@@ -1352,14 +1352,65 @@ add_filter('upload_dir', function (array $uploads) {
     return $uploads;
 });
 
-add_filter( 'woocommerce_states', 'App\custom_woocommerce_states' );
+/**
+ * Billing (and Woo's CA state list) must include every province. Delivery is
+ * Edmonton-only, so shipping / the cart calculator stay Alberta.
+ */
+function bonton_alberta_only_states()
+{
+    return [
+        'AB' => __('Alberta', 'woocommerce'),
+    ];
+}
 
-function custom_woocommerce_states( $states ) {
-    $states['CA'] = array(
-        'AB' => __( 'Alberta', 'woocommerce' ),
-    );
+add_filter('woocommerce_checkout_fields', 'App\\bonton_restrict_shipping_state_to_alberta', 10020);
 
-    return $states;
+function bonton_restrict_shipping_state_to_alberta($fields)
+{
+    if (isset($fields['shipping']['shipping_state'])) {
+        $fields['shipping']['shipping_state']['options'] = bonton_alberta_only_states();
+        $fields['shipping']['shipping_state']['default'] = 'AB';
+    }
+
+    return $fields;
+}
+
+add_action('wp_footer', 'App\\bonton_lock_shipping_state_to_alberta_js', 31);
+
+function bonton_lock_shipping_state_to_alberta_js()
+{
+    if (!function_exists('is_checkout') && !function_exists('is_cart')) {
+        return;
+    }
+    if ((!is_checkout() || is_wc_endpoint_url()) && !is_cart()) {
+        return;
+    }
+    $label = wp_json_encode(__('Alberta', 'woocommerce'));
+    ?>
+    <script type="text/javascript">
+    jQuery(function ($) {
+        function lockShippingStateToAlberta() {
+            $('#shipping_state, #calc_shipping_state').each(function () {
+                var $state = $(this);
+                if (!$state.length || !$state.is('select')) {
+                    return;
+                }
+                var html = '<option value="AB">' + <?php echo $label; ?> + '</option>';
+                if ($state.html() === html && $state.val() === 'AB') {
+                    return;
+                }
+                $state.html(html);
+                if ($state.val() !== 'AB') {
+                    $state.val('AB');
+                }
+            });
+        }
+
+        lockShippingStateToAlberta();
+        $(document.body).on('country_to_state_changed updated_checkout updated_wc_div', lockShippingStateToAlberta);
+    });
+    </script>
+    <?php
 }
 
 /**

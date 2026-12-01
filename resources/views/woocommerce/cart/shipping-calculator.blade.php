@@ -46,6 +46,9 @@ do_action( 'woocommerce_before_shipping_calculator' ); ?>
 			$current_cc = WC()->customer->get_shipping_country();
 			$current_r  = WC()->customer->get_shipping_state();
 			$states     = WC()->countries->get_states( $current_cc );
+			if ( $current_cc === 'CA' ) {
+				$states = \App\bonton_alberta_only_states();
+			}
 
 			if ( is_array( $states ) && empty( $states ) ) {
 				?>
