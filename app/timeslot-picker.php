@@ -5,6 +5,7 @@ namespace App;
 /**
  * Delivery + pickup timeslot selects on cart/checkout (previously mu-plugins/timeslot-picker.php).
  * Pickup afternoon slot uses 2pm–5pm when session pickup date is Saturday (store closes at 5pm).
+ * Christmas Eve and New Year's Eve 2026 close at 3pm, so that afternoon slot is 2pm–3pm.
  */
 
 /* -------------------------------------------------------------------------
@@ -42,6 +43,26 @@ function bonton_pickup_date_is_saturday()
     $obj = bonton_session_pickup_date_object();
 
     return $obj && $obj->format('l') === 'Saturday';
+}
+
+/**
+ * Pickup dates when the store closes at 3pm. Last afternoon window is 2pm–3pm.
+ *
+ * @return string[] Y-m-d dates in America/Edmonton.
+ */
+function bonton_pickup_early_close_dates()
+{
+    return [
+        '2026-12-24',
+        '2026-12-31',
+    ];
+}
+
+function bonton_pickup_date_closes_at_3pm()
+{
+    $obj = bonton_session_pickup_date_object();
+
+    return $obj && in_array($obj->format('Y-m-d'), bonton_pickup_early_close_dates(), true);
 }
 
 /* -------------------------------------------------------------------------
@@ -263,7 +284,13 @@ function display_timeslot_on_order_item_totals($total_rows, $order, $tax_display
 
 function timeslot_pickup_settings()
 {
-    $afternoon_label = bonton_pickup_date_is_saturday() ? '2pm - 5pm' : '2pm - 6pm';
+    if (bonton_pickup_date_closes_at_3pm()) {
+        $afternoon_label = '2pm - 3pm';
+    } elseif (bonton_pickup_date_is_saturday()) {
+        $afternoon_label = '2pm - 5pm';
+    } else {
+        $afternoon_label = '2pm - 6pm';
+    }
 
     return [
         'targeted_methods' => ['local_pickup:3', 'local_pickup:4', 'local_pickup:7', 'local_pickup:9', 'local_pickup:1', 'local_pickup:2', 'local_pickup:5', 'local_pickup:6'],
