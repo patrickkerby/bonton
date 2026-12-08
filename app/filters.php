@@ -434,9 +434,22 @@ function bonton_persist_pickup_date_to_session(\DateTime $date_obj) {
         return;
     }
 
+    $previous_ymd = (string) WC()->session->get('pickup_date_formatted');
+    $next_ymd = $normalized->format('Y-m-d');
+    $early_close = function_exists(__NAMESPACE__ . '\\bonton_pickup_early_close_dates')
+        ? bonton_pickup_early_close_dates()
+        : [];
+    $crossed_early_close = in_array($previous_ymd, $early_close, true) !== in_array($next_ymd, $early_close, true);
+
     WC()->session->set('pickup_date', $normalized->format('l, F j, Y'));
-    WC()->session->set('pickup_date_formatted', $normalized->format('Y-m-d'));
+    WC()->session->set('pickup_date_formatted', $next_ymd);
     WC()->session->set('pickup_date_object', $normalized);
+
+    if ($crossed_early_close) {
+        WC()->session->__unset('timeslot_pickup');
+        WC()->session->__unset('timeslot_pickup_label');
+    }
+
     WC()->session->save_data();
 }
 

@@ -5,7 +5,7 @@ namespace App;
 /**
  * Delivery + pickup timeslot selects on cart/checkout (previously mu-plugins/timeslot-picker.php).
  * Pickup afternoon slot uses 2pm–5pm when session pickup date is Saturday (store closes at 5pm).
- * Christmas Eve and New Year's Eve 2026 close at 3pm, so that afternoon slot is 2pm–3pm.
+ * Christmas Eve and New Year's Eve 2026 close at 3pm, so those days offer 9am–12pm and 12pm–3pm only.
  */
 
 /* -------------------------------------------------------------------------
@@ -46,7 +46,7 @@ function bonton_pickup_date_is_saturday()
 }
 
 /**
- * Pickup dates when the store closes at 3pm. Last afternoon window is 2pm–3pm.
+ * Pickup dates when the store closes at 3pm. Those days use two windows: 9am–12pm and 12pm–3pm.
  *
  * @return string[] Y-m-d dates in America/Edmonton.
  */
@@ -285,26 +285,85 @@ function display_timeslot_on_order_item_totals($total_rows, $order, $tax_display
 function timeslot_pickup_settings()
 {
     if (bonton_pickup_date_closes_at_3pm()) {
-        $afternoon_label = '2pm - 3pm';
-    } elseif (bonton_pickup_date_is_saturday()) {
-        $afternoon_label = '2pm - 5pm';
+        $field_options = [
+            __('Choose a time slot', 'woocommerce'),
+            '9am - 12pm',
+            '12pm - 3pm',
+        ];
     } else {
-        $afternoon_label = '2pm - 6pm';
+        $afternoon_label = bonton_pickup_date_is_saturday() ? '2pm - 5pm' : '2pm - 6pm';
+        $field_options = [
+            __('Choose a time slot', 'woocommerce'),
+            '9am - 11am',
+            '11am - 2pm',
+            $afternoon_label,
+        ];
     }
 
-    return [
+    $settings = [
         'targeted_methods' => ['local_pickup:3', 'local_pickup:4', 'local_pickup:7', 'local_pickup:9', 'local_pickup:1', 'local_pickup:2', 'local_pickup:5', 'local_pickup:6'],
         'field_id'         => 'timeslot_pickup',
         'field_type'       => 'select',
         'field_label'      => '',
         'label_name'       => __('Time Slot:', 'woocommerce'),
-        'field_options'    => [
-            __('Choose a time slot', 'woocommerce'),
-            '9am - 11am',
-            '11am - 2pm',
-            $afternoon_label,
-        ],
+        'field_options'    => $field_options,
     ];
+
+    bonton_normalize_pickup_timeslot_session($settings);
+
+    return $settings;
+}
+
+/**
+ * Drop a saved pickup slot that is not one of the options for the current date.
+ * The session stores the option index, so a normal-day choice must not be reused
+ * on a 3pm-close day (and the reverse).
+ */
+function bonton_normalize_pickup_timeslot_session(array $settings)
+{
+    static $running = false;
+
+    if ($running || !function_exists('WC') || !WC()->session) {
+        return;
+    }
+
+    $field_id = $settings['field_id'];
+    if (!WC()->session->__isset($field_id)) {
+        return;
+    }
+
+    $value = WC()->session->get($field_id);
+    if ($value === '' || $value === null || $value === 0 || $value === '0') {
+        return;
+    }
+
+    $options = $settings['field_options'];
+    $current_label = isset($options[$value]) ? $options[$value] : null;
+    $stored_label = WC()->session->get($field_id . '_label');
+    $is_early = bonton_pickup_date_closes_at_3pm();
+    $early_labels = ['9am - 12pm', '12pm - 3pm'];
+    $invalid = ($current_label === null);
+
+    if (!$invalid && is_string($stored_label) && $stored_label !== '') {
+        $stored_is_early = in_array($stored_label, $early_labels, true);
+        if ($stored_is_early !== $is_early) {
+            $invalid = true;
+        }
+    }
+
+    // Older carts stored only the option index, which points at a different window on these dates.
+    if (!$invalid && ($stored_label === null || $stored_label === '') && $is_early) {
+        $invalid = true;
+    }
+
+    if (!$invalid) {
+        return;
+    }
+
+    $running = true;
+    WC()->session->__unset($field_id);
+    WC()->session->__unset($field_id . '_label');
+    $running = false;
 }
 
 add_action('woocommerce_after_shipping_rate', __NAMESPACE__ . '\\timeslot_pickup_company_custom_select_field', 20, 2);
@@ -390,8 +449,13 @@ function set_timeslot_pickup_company_name()
     }
 
     WC()->session->set($field_id, $value);
+    if ($value === 0 || $value === '0' || !isset($field_options[$value])) {
+        WC()->session->__unset($field_id . '_label');
+    } else {
+        WC()->session->set($field_id . '_label', $field_options[$value]);
+    }
 
-    echo $label . ' | ' . $field_options[$value];
+    echo $label . ' | ' . (isset($field_options[$value]) ? $field_options[$value] : '');
     wp_die();
 }
 
@@ -413,9 +477,12 @@ function save_timeslot_pickup_company_as_order_meta($order)
 {
     extract(timeslot_pickup_settings());
 
-    if (has_timeslot_pickup_field() && isset($_POST[$field_id]) && !empty($_POST[$field_id])) {
-        $order->update_meta_data('_' . $field_id, $field_options[esc_attr(wp_unslash($_POST[$field_id]))]);
+    $posted = isset($_POST[$field_id]) ? esc_attr(wp_unslash($_POST[$field_id])) : '';
+
+    if (has_timeslot_pickup_field() && $posted !== '' && isset($field_options[$posted])) {
+        $order->update_meta_data('_' . $field_id, $field_options[$posted]);
         WC()->session->__unset($field_id);
+        WC()->session->__unset($field_id . '_label');
     }
 }
 
