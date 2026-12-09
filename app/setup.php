@@ -80,6 +80,50 @@ add_action('wp_enqueue_scripts', function () {
     ]);
 }, 100);
 
+/**
+ * Payment / checkout-only assets that plugins enqueue on every page (production loads
+ * Moneris Checkout, the SkyVerge payment-form script, jQuery Payment and WooCommerce's
+ * address autocomplete on the homepage). Matched by source path because the handles
+ * carry plugin-version suffixes. Kept on checkout (incl. order-pay), cart and My Account
+ * (saved payment methods). Moneris Apple Pay / Google Pay are off, so product pages
+ * don't need them.
+ */
+function dequeue_checkout_only_assets() {
+    if (is_admin() || !function_exists('is_checkout')) {
+        return;
+    }
+    if (is_checkout() || is_cart() || is_account_page()
+        || (function_exists('is_add_payment_method_page') && is_add_payment_method_page())) {
+        return;
+    }
+
+    $patterns = [
+        '/woocommerce-gateway-moneris/',
+        'gateway.moneris.com',
+        '/jquery-payment/',
+        '/frontend/address-autocomplete',
+        '/css/address-autocomplete',
+    ];
+
+    foreach (['script' => wp_scripts(), 'style' => wp_styles()] as $type => $deps) {
+        foreach ((array) $deps->queue as $handle) {
+            $src = isset($deps->registered[$handle]) ? $deps->registered[$handle]->src : '';
+            if (!is_string($src) || $src === '') {
+                continue;
+            }
+            foreach ($patterns as $pattern) {
+                if (strpos($src, $pattern) !== false) {
+                    $type === 'script' ? wp_dequeue_script($handle) : wp_dequeue_style($handle);
+                    break;
+                }
+            }
+        }
+    }
+}
+add_action('wp_enqueue_scripts', __NAMESPACE__ . '\\dequeue_checkout_only_assets', 999);
+// Some gateways enqueue late; catch those before footer scripts print (priority 10).
+add_action('wp_print_footer_scripts', __NAMESPACE__ . '\\dequeue_checkout_only_assets', 1);
+
 add_action('wp_print_scripts', function () {
     if (function_exists('WC')) {
         wp_dequeue_script('wc-cart-fragments');
