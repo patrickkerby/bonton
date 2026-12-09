@@ -283,27 +283,33 @@ export default {
         }
       }
 
-      // Lead time (33 or 57) for the current cart from cookies, or null when unknown.
-      // bonton_lead_hours ("<hours>|<cart hash>") is set server-side alongside
-      // WooCommerce's cart cookies; it is only trusted when the hash matches.
-      function leadHoursFromCookies() {
-        var hasItems = readCookie('woocommerce_items_in_cart') === '1';
+      // bonton_lead_hours = "<lead hours>|<cart signature>", set server-side whenever
+      // WooCommerce sets its cart cookies and cleared when the cart empties (filters.php).
+      function readCartUiCookie() {
         var raw = readCookie('bonton_lead_hours');
-        if (!hasItems && !raw) {
-          // Empty cart. (bonton_lead_hours is cleared server-side when the cart empties,
-          // so its presence also means "not empty" if Woo's cookie were ever unreadable.)
-          return 33;
-        }
-        var cartHash = readCookie('woocommerce_cart_hash');
-        if (!cartHash || !raw) {
-          return null;
-        }
-        var parts = raw.split('|');
-        if (parts.length !== 2 || parts[1] !== cartHash) {
+        var parts = raw ? raw.split('|') : [];
+        if (parts.length !== 2 || !parts[1]) {
           return null;
         }
         var hours = parseInt(parts[0], 10);
-        return hours === 33 || hours === 57 ? hours : null;
+        return {
+          hours: hours === 33 || hours === 57 ? hours : null,
+          signature: parts[1],
+        };
+      }
+
+      // Lead time (33 or 57) for the current cart from cookies, or null when unknown.
+      function leadHoursFromCookies() {
+        var hasItems = readCookie('woocommerce_items_in_cart') === '1';
+        var ui = readCartUiCookie();
+        if (!hasItems && !ui) {
+          return 33; // Empty cart.
+        }
+        if (!hasItems || !ui) {
+          // Cookies disagree (e.g. a session from before this cookie existed): ask the server.
+          return null;
+        }
+        return ui.hours;
       }
 
       // Recomputed on each call so a long-open tab does not keep yesterday's start date.
@@ -672,7 +678,7 @@ export default {
           if (hydrateAfterSave) {
             // Date is settled server-side now; hydrate count / bulk progress.
             hydrateAfterSave = false;
-            refreshHeaderUiState();
+            hydrateHeader();
           }
           if (resumed) {
             return;
@@ -912,6 +918,46 @@ export default {
 
         applyPickupDateLabel(ymd, display);
         applyPickerOptions();
+      }
+
+      // Header state mirrored in the bonton_hdr cookie (filters.php), in the same shape the
+      // bonton_header_ui_state endpoint returns. Null when the cookie is missing.
+      function headerStateFromCookie() {
+        var raw = readCookie('bonton_hdr');
+        var p = raw ? raw.split('|') : [];
+        if (p.length !== 8 || p[0] !== '1') {
+          return null;
+        }
+        var ymd = p[1];
+        var display = '';
+        var ymdParts = ymd ? ymd.split('-') : [];
+        if (ymdParts.length === 3) {
+          var d = new Date(parseInt(ymdParts[0], 10), parseInt(ymdParts[1], 10) - 1, parseInt(ymdParts[2], 10));
+          display = isNaN(d.getTime()) ? '' : formatPickupLabelFromDate(d);
+        }
+        return {
+          date_ymd: display ? ymd : '',
+          date_display: display,
+          count: parseInt(p[2], 10) || 0,
+          bulk_discount_progress: {
+            enabled: p[3] === '1',
+            total_units: parseFloat(p[4]) || 0,
+            current_tier: parseInt(p[5], 10) || 0,
+            units_to_next: parseFloat(p[6]) || 0,
+          },
+        };
+      }
+
+      // Header from the cookie when present (no request); otherwise ask the server, whose
+      // response also sets the cookie so later pages don't need to.
+      function hydrateHeader() {
+        var fromCookie = headerStateFromCookie();
+        if (!fromCookie) {
+          refreshHeaderUiState();
+          return;
+        }
+        applyUtilityBannerFromState(fromCookie);
+        $(document.body).trigger('bonton_header_ui_state_updated', [fromCookie]);
       }
 
       function fetchHeaderUiState() {
@@ -1180,11 +1226,12 @@ export default {
         applyLimitedMenuNotice(previewedPickupYmd);
       });
 
-      // Fast hydrate on load (session date / bulk / cart count). Calendar lead time comes
+      // Header on load (session date / bulk / cart count), from the bonton_hdr cookie when
+      // present. Calendar lead time comes
       // from cookies when the picker opens; full rules are only fetched as a fallback.
       // An unconfirmed pick from the previous page is re-sent first (it hydrates after).
       if (!resumePendingPickupSave()) {
-        refreshHeaderUiState();
+        hydrateHeader();
       }
 
       $(window).on('resize', positionDateDropdown);
@@ -1197,7 +1244,7 @@ export default {
             applyPickupDateLabel(stored.ymd, stored.display);
           }
           if (savePickupDateInFlight || !resumePendingPickupSave()) {
-            refreshHeaderUiState();
+            hydrateHeader();
           }
         }
       });
@@ -1640,6 +1687,32 @@ export default {
         setCartIconCount(storedCount);
       }
 
+      // bonton_hdr cookie (filters.php) holds the server's latest count, kept current on
+      // every cart change, so it wins over this tab's stored value. Read directly: the
+      // banner module hydrates from it before this module's listeners are bound.
+      function cartCountFromHeaderCookie() {
+        var match = document.cookie.match(/(?:^|; )bonton_hdr=([^;]*)/);
+        if (!match) {
+          return null;
+        }
+        var parts;
+        try {
+          parts = decodeURIComponent(match[1]).split('|');
+        } catch (err) {
+          return null;
+        }
+        if (parts.length !== 8 || parts[0] !== '1') {
+          return null;
+        }
+        var n = parseInt(parts[2], 10);
+        return isNaN(n) ? null : n;
+      }
+
+      var cookieCount = cartCountFromHeaderCookie();
+      if (cookieCount !== null) {
+        setCartIconCount(cookieCount);
+      }
+
       function readCartCountFromForm() {
         if (!$('.woocommerce-cart-form').length) {
           return null;
@@ -1770,14 +1843,20 @@ export default {
         }
       });
 
-      // Fallback if header hydrate is unavailable (e.g. wholesale / no utility banner).
-      if (!$('#global-date-picker-btn').length) {
+      // Fallback if header hydrate is unavailable (e.g. wholesale / no utility banner)
+      // and the header cookie hasn't been set yet.
+      if (!$('#global-date-picker-btn').length && cookieCount === null) {
         syncCartIconCount();
       }
 
       window.addEventListener('pageshow', function (event) {
         if (event.persisted) {
           if ($('#global-date-picker-btn').length) {
+            return;
+          }
+          var restoredCount = cartCountFromHeaderCookie();
+          if (restoredCount !== null) {
+            setCartIconCount(restoredCount);
             return;
           }
           syncCartIconCount();

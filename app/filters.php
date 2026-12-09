@@ -105,18 +105,32 @@ function bonton_cart_lead_time_hours_fast(): int {
 }
 
 /**
- * Lead-time cookie for the header date picker: "<hours>|<cart hash>".
+ * Cart cookie for the header UI: "<lead hours>|<cart signature>", e.g. "57|3f9c0a1b2c3d4e5f".
  *
- * Set alongside WooCommerce's own cart cookies (page loads and add-to-cart AJAX), so the
- * picker can open instantly without asking the server. JS only trusts it when the hash
- * matches the woocommerce_cart_hash cookie; otherwise it falls back to
- * bonton_cart_pickup_calendar_state. Display hint only: the cart conflict check and the
- * cart-page date POST still enforce lead time server-side.
+ * - Lead hours (33 / 57) let the date picker open instantly without asking the server.
+ * - The signature identifies the cart's contents (items + quantities), so JS can tell
+ *   whether per-tab caches (bulk-discount dots) still describe the current cart.
+ *   WooCommerce's own woocommerce_cart_hash can't be used for that: it includes the cart
+ *   total, which differs between an add-to-cart request and a page load for the same cart.
+ *
+ * Set whenever WooCommerce sets its cart cookies, and re-synced at the end of the
+ * background add and the header/calendar endpoints. Cleared when the cart empties.
+ * Display hint only: the cart conflict check and the cart-page date POST still enforce
+ * lead time server-side.
  */
 const BONTON_LEAD_TIME_COOKIE = 'bonton_lead_hours';
 
+function bonton_cart_signature(): string {
+    $parts = [];
+    foreach (WC()->cart->get_cart() as $cart_item_key => $cart_item) {
+        $parts[] = $cart_item_key . ':' . (float) $cart_item['quantity'];
+    }
+    sort($parts);
+    return substr(md5(implode('|', $parts)), 0, 16);
+}
+
 function bonton_sync_lead_time_cookie() {
-    if (headers_sent() || !function_exists('WC') || !WC()->cart) {
+    if (headers_sent() || !function_exists('WC') || !WC()->cart || !did_action('wp_loaded')) {
         return;
     }
 
@@ -128,21 +142,79 @@ function bonton_sync_lead_time_cookie() {
         return;
     }
 
-    $hash = WC()->cart->get_cart_hash();
+    $signature = bonton_cart_signature();
     $current = isset($_COOKIE[BONTON_LEAD_TIME_COOKIE]) ? (string) wp_unslash($_COOKIE[BONTON_LEAD_TIME_COOKIE]) : '';
     $parts = explode('|', $current, 2);
-    if (count($parts) === 2 && $parts[1] === $hash) {
+    if (count($parts) === 2 && $parts[1] === $signature) {
         return; // Already describes this exact cart.
     }
 
-    $value = bonton_cart_lead_time_hours_fast() . '|' . $hash;
+    $value = bonton_cart_lead_time_hours_fast() . '|' . $signature;
     wc_setcookie(BONTON_LEAD_TIME_COOKIE, $value);
     $_COOKIE[BONTON_LEAD_TIME_COOKIE] = $value;
 }
 
 add_action('woocommerce_set_cart_cookies', function ($set) {
     bonton_sync_lead_time_cookie();
+    bonton_sync_header_cookie();
 });
+
+/**
+ * Header state cookie (bonton_hdr): mirrors what bonton_header_ui_state returns, so pages
+ * render the utility banner (date, cart count, bulk-discount dots) without a request.
+ *
+ * Format: "1|<pickup Y-m-d>|<count>|<bulk enabled 0/1>|<units>|<tier>|<units to next>|<cart signature>"
+ *
+ * Re-set wherever that state changes: WooCommerce cart cookie updates (adds, page loads,
+ * cart emptied), pickup date saves, and the header endpoint itself (which also creates it
+ * for brand-new visitors, so they make that request once, not on every page). Cleared on
+ * login/logout, when the session changes. Expires with WooCommerce's 48h session window
+ * so it never outlives the session it mirrors.
+ */
+const BONTON_HEADER_COOKIE = 'bonton_hdr';
+
+function bonton_sync_header_cookie(bool $force = false) {
+    if (headers_sent() || !function_exists('WC') || !WC()->session || !did_action('wp_loaded')) {
+        return;
+    }
+
+    $has_items = WC()->cart && !WC()->cart->is_empty();
+    $signature = $has_items ? bonton_cart_signature() : '';
+    $ymd = (string) WC()->session->get('pickup_date_formatted');
+
+    $current = isset($_COOKIE[BONTON_HEADER_COOKIE]) ? explode('|', (string) wp_unslash($_COOKIE[BONTON_HEADER_COOKIE])) : [];
+    if (!$force && count($current) === 8 && $current[1] === $ymd && $current[7] === $signature) {
+        return; // Same cart, same date: nothing in the header changed.
+    }
+
+    $payload = bonton_header_ui_state_payload();
+    $bulk = $payload['bulk_discount_progress'];
+    $value = implode('|', [
+        '1',
+        $payload['date_ymd'],
+        (int) $payload['count'],
+        !empty($bulk['enabled']) ? 1 : 0,
+        round((float) ($bulk['total_units'] ?? 0), 2),
+        (int) ($bulk['current_tier'] ?? 0),
+        round((float) ($bulk['units_to_next'] ?? 0), 2),
+        $signature,
+    ]);
+
+    wc_setcookie(BONTON_HEADER_COOKIE, $value, time() + 2 * DAY_IN_SECONDS);
+    $_COOKIE[BONTON_HEADER_COOKIE] = $value;
+}
+
+function bonton_clear_header_cookie() {
+    if (isset($_COOKIE[BONTON_HEADER_COOKIE]) && !headers_sent()) {
+        wc_setcookie(BONTON_HEADER_COOKIE, '', time() - HOUR_IN_SECONDS);
+        unset($_COOKIE[BONTON_HEADER_COOKIE]);
+    }
+}
+
+// Session changes hands on login/logout (guest cart merges, user switching): let the
+// next page re-hydrate from the server instead of trusting the old mirror.
+add_action('wp_login', __NAMESPACE__ . '\\bonton_clear_header_cookie');
+add_action('wp_logout', __NAMESPACE__ . '\\bonton_clear_header_cookie');
 
 /**
  * Add "… Continued" to the excerpt
@@ -537,6 +609,8 @@ function bonton_persist_pickup_date_to_session(\DateTime $date_obj) {
     }
 
     WC()->session->save_data();
+
+    bonton_sync_header_cookie();
 }
 
 /**
@@ -672,6 +746,9 @@ function bonton_header_ui_state_payload(): array {
 
 function bonton_ajax_header_ui_state() {
     check_ajax_referer('bonton_nonce', 'nonce');
+    bonton_sync_lead_time_cookie();
+    // Force: this is the "cookie missing" path, so always (re)create it.
+    bonton_sync_header_cookie(true);
     nocache_headers();
     header('Cache-Control: private, no-store, no-cache, must-revalidate, max-age=0');
 
@@ -720,6 +797,9 @@ add_action('wp_loaded', function () {
         }, (array) $list));
     };
     $errors = $text($notices['error'] ?? []);
+
+    bonton_sync_lead_time_cookie();
+    bonton_sync_header_cookie();
 
     nocache_headers();
     header('Cache-Control: private, no-store, no-cache, must-revalidate, max-age=0');
