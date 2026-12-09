@@ -253,6 +253,8 @@ export default {
       var savePickupDateInFlight = false;
       var pickupDateWriteGeneration = 0;
       var previewedPickupYmd = null;
+      var bulkBlackoutDates = [];
+      var bulkBlackoutTemplate = '';
       var ignorePickerChange = true;
       var calendarStateStale = false;
       var refreshInFlight = null;
@@ -264,6 +266,49 @@ export default {
         var w = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
         var m = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
         return w[d.getDay()] + ', ' + m[d.getMonth()] + ' ' + d.getDate();
+      }
+
+      function formatBulkBlackoutDate(ymd) {
+        var parts = String(ymd || '').split('-');
+        if (parts.length !== 3) {
+          return '';
+        }
+        var date = new Date(parseInt(parts[0], 10), parseInt(parts[1], 10) - 1, parseInt(parts[2], 10));
+        if (isNaN(date.getTime())) {
+          return '';
+        }
+        var weekdays = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+        var months = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
+        return weekdays[date.getDay()] + ', ' + months[date.getMonth()] + ' ' + date.getDate();
+      }
+
+      function bulkBlackoutNote(ymd) {
+        if (!ymd || !bulkBlackoutTemplate || bulkBlackoutDates.indexOf(ymd) === -1) {
+          return '';
+        }
+        var human = formatBulkBlackoutDate(ymd);
+        return human ? bulkBlackoutTemplate.replace('%s', human) : '';
+      }
+
+      function applyUtilityBulkNote(ymd) {
+        var $note = $('#utility-bulk-discount-note');
+        if (!$note.length) {
+          return;
+        }
+        var text = bulkBlackoutNote(ymd);
+        if (!text) {
+          $note.attr('hidden', true).text('');
+          return;
+        }
+        $note.text(text).removeAttr('hidden');
+      }
+
+      function currentUtilityPickupYmd() {
+        if (previewedPickupYmd) {
+          return previewedPickupYmd;
+        }
+        var stored = readStoredPickupDate();
+        return stored && stored.ymd ? stored.ymd : '';
       }
 
       function ymdFromDate(d) {
@@ -588,6 +633,7 @@ export default {
           var dd = ('0' + d.getDate()).slice(-2);
           var mm = ('0' + (d.getMonth() + 1)).slice(-2);
           var yyyy = d.getFullYear();
+          applyUtilityBulkNote(yyyy + '-' + mm + '-' + dd);
           saveDateAndUpdate(dd + '/' + mm + '/' + yyyy, d);
         });
 
@@ -658,6 +704,13 @@ export default {
           return;
         }
 
+        if (Array.isArray(data.bulk_blackout_dates)) {
+          bulkBlackoutDates = data.bulk_blackout_dates;
+        }
+        if (typeof data.bulk_blackout_template === 'string') {
+          bulkBlackoutTemplate = data.bulk_blackout_template;
+        }
+
         applyUtilityBannerBulkProgress(data.bulk_discount_progress);
 
         if (typeof data.lead_time_hours !== 'undefined') {
@@ -677,10 +730,12 @@ export default {
           }
         }
         if (savePickupDateInFlight) {
+          applyUtilityBulkNote(previewedPickupYmd || ymd);
           return;
         }
 
         applyPickupDateLabel(ymd, display);
+        applyUtilityBulkNote(ymd);
 
         if (typeof data.lead_time_hours !== 'undefined' || data.available_dates) {
           initBootstrap();
@@ -816,6 +871,7 @@ export default {
       }
 
       function showUtilityDateDropdown() {
+        applyUtilityBulkNote(currentUtilityPickupYmd());
         if (!$dropdown.is(':visible')) {
           positionDateDropdown();
           $dropdown.fadeIn(150, positionDateDropdown);

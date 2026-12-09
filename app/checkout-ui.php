@@ -35,6 +35,11 @@ function bonton_checkout_hide_plugin_points_notices($render)
         return false;
     }
 
+    // Cart already has the Points button. Hide the plugin's mid-page redeem bar.
+    if (function_exists('is_cart') && is_cart() && current_filter() === 'wc_points_rewards_should_render_redeem_points_message') {
+        return false;
+    }
+
     return $render;
 }
 

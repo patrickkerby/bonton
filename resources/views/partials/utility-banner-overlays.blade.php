@@ -10,6 +10,7 @@
       <div id="global-datepicker" data-selected-date=""></div>
     </div>
     <p class="utility-banner__date-note">3&nbsp;PM cutoff for next-day pickup.<br>Home delivery available on Saturdays!</p>
+    <p class="utility-banner__date-note utility-banner__bulk-note" id="utility-bulk-discount-note" hidden></p>
   </div>
 
   <div class="utility-banner__popover" id="bulk-info-popover" style="display:none;">

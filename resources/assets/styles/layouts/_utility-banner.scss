@@ -105,6 +105,12 @@
     font-weight: 500;
   }
 
+  &__bulk-note {
+    font-style: normal;
+    font-weight: 600;
+    color: darken($highlight, 12%);
+  }
+
   &__date-toast {
     position: absolute;
     top: calc(100% + 0.35rem);
