@@ -254,11 +254,116 @@ export default {
       var pickupDateWriteGeneration = 0;
       var previewedPickupYmd = null;
       var ignorePickerChange = true;
-      var calendarStateStale = false;
       var refreshInFlight = null;
+      var refreshQueued = false;
       var headerUiInFlight = null;
       var suppressOutsideCloseUntil = 0;
+      // Newest pick made while a save was in flight; sent once the current save returns
+      // so saves reach the server in order (latest pick wins).
+      var queuedPickupSave = null;
+      // Last date the server confirmed; failed saves revert to this.
+      var lastConfirmedPickup = null;
       var PICKUP_DATE_STORAGE_KEY = 'bonton_pickup_date';
+      // Pick not yet confirmed by the server. Survives navigation so the next page
+      // re-sends it instead of letting header hydration flash the old date back.
+      var PENDING_SAVE_STORAGE_KEY = 'bonton_pickup_date_pending';
+      var PENDING_SAVE_MAX_AGE_MS = 60000;
+
+      function readCookie(name) {
+        var match = document.cookie.match(new RegExp('(?:^|; )' + name + '=([^;]*)'));
+        if (!match) {
+          return null;
+        }
+        try {
+          return decodeURIComponent(match[1]);
+        } catch (err) {
+          return match[1];
+        }
+      }
+
+      // Lead time (33 or 57) for the current cart from cookies, or null when unknown.
+      // bonton_lead_hours ("<hours>|<cart hash>") is set server-side alongside
+      // WooCommerce's cart cookies; it is only trusted when the hash matches.
+      function leadHoursFromCookies() {
+        var hasItems = readCookie('woocommerce_items_in_cart') === '1';
+        var raw = readCookie('bonton_lead_hours');
+        if (!hasItems && !raw) {
+          // Empty cart. (bonton_lead_hours is cleared server-side when the cart empties,
+          // so its presence also means "not empty" if Woo's cookie were ever unreadable.)
+          return 33;
+        }
+        var cartHash = readCookie('woocommerce_cart_hash');
+        if (!cartHash || !raw) {
+          return null;
+        }
+        var parts = raw.split('|');
+        if (parts.length !== 2 || parts[1] !== cartHash) {
+          return null;
+        }
+        var hours = parseInt(parts[0], 10);
+        return hours === 33 || hours === 57 ? hours : null;
+      }
+
+      // Recomputed on each call so a long-open tab does not keep yesterday's start date.
+      function setLeadHours(hours) {
+        leadHours = hours;
+        if (window.bontonData) {
+          window.bontonData.needsExtraLeadTime = hours >= 57 ? 1 : 0;
+        }
+        startDate = dayjs().add(hours, 'hour').toDate();
+      }
+
+      // True when lead time is known locally (no server round trip needed).
+      function syncLeadTimeFromCookies() {
+        var hours = leadHoursFromCookies();
+        if (hours === null) {
+          return false;
+        }
+        setLeadHours(hours);
+        return true;
+      }
+
+      // Small spinner on the closed date button while a pick is being saved.
+      function setDateButtonSaving(on) {
+        $btn.toggleClass('is-saving', on);
+        $btn.attr('aria-busy', on ? 'true' : 'false');
+        $btn.find('.utility-banner__date-caret')
+          .toggleClass('fa-caret-down', !on)
+          .toggleClass('fa-circle-notch fa-spin', on);
+      }
+
+      function readPendingPickupSave() {
+        try {
+          var parsed = JSON.parse(window.sessionStorage.getItem(PENDING_SAVE_STORAGE_KEY) || 'null');
+          if (!parsed || !parsed.dateText || !parsed.ymd || !parsed.ts) {
+            return null;
+          }
+          if (Date.now() - parsed.ts > PENDING_SAVE_MAX_AGE_MS) {
+            window.sessionStorage.removeItem(PENDING_SAVE_STORAGE_KEY);
+            return null;
+          }
+          return parsed;
+        } catch (err) {
+          return null;
+        }
+      }
+
+      function writePendingPickupSave(pick) {
+        try {
+          if (!pick) {
+            window.sessionStorage.removeItem(PENDING_SAVE_STORAGE_KEY);
+            return;
+          }
+          window.sessionStorage.setItem(PENDING_SAVE_STORAGE_KEY, JSON.stringify({
+            dateText: pick.dateText,
+            ymd: pick.ymd,
+            display: pick.display,
+            ts: Date.now(),
+          }));
+        } catch (err) {
+          // Ignore quota / private-mode failures.
+        }
+      }
 
       function formatPickupLabelFromDate(d) {
         var w = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
@@ -410,7 +515,8 @@ export default {
           $overlay.find('span').text(message || 'Saving date…');
         }
         $dropdown.toggleClass('is-saving', on);
-        $btn.attr('aria-busy', on ? 'true' : 'false');
+        // A pending date save keeps the button busy even after the overlay clears.
+        $btn.attr('aria-busy', (on || $btn.hasClass('is-saving')) ? 'true' : 'false');
       }
 
       var deliveryToastTimer = null;
@@ -452,78 +558,181 @@ export default {
         applyPickupDateLabel('', '');
       }
 
+      // POST save_pickup_date. keepalive lets the request finish if the shopper
+      // navigates right after picking; jQuery fallback for browsers without fetch.
+      function postPickupDate(dateText) {
+        var ajaxUrl = window.bontonData.ajaxUrl;
+        var fields = {
+          action: 'save_pickup_date',
+          nonce: window.bontonData.nonce,
+          date: dateText,
+        };
+
+        if (!window.fetch || !window.URLSearchParams) {
+          return $.ajax({
+            url: ajaxUrl,
+            type: 'POST',
+            cache: false,
+            data: fields,
+            dataType: 'json',
+            timeout: 30000,
+          });
+        }
+
+        var body = new URLSearchParams();
+        Object.keys(fields).forEach(function (key) {
+          body.append(key, fields[key]);
+        });
+        var abort = window.AbortController ? new window.AbortController() : null;
+        var timer = abort ? window.setTimeout(function () { abort.abort(); }, 30000) : null;
+
+        return window.fetch(ajaxUrl, {
+          method: 'POST',
+          body: body,
+          credentials: 'same-origin',
+          cache: 'no-store',
+          keepalive: true,
+          signal: abort ? abort.signal : undefined,
+        }).then(function (res) {
+          if (timer) {
+            window.clearTimeout(timer);
+          }
+          if (!res.ok) {
+            throw new Error('save_pickup_date HTTP ' + res.status);
+          }
+          return res.json();
+        }, function (err) {
+          if (timer) {
+            window.clearTimeout(timer);
+          }
+          throw err;
+        });
+      }
+
+      function failPickupDateSave(resumed) {
+        writePendingPickupSave(null);
+        setDateButtonSaving(false);
+        if (resumed) {
+          // Previous page's pick: we don't know what was confirmed, so ask the server.
+          refreshHeaderUiState();
+        } else {
+          revertPickupDate(lastConfirmedPickup);
+        }
+        showUtilityDeliveryToast('We couldn’t save your pickup date. Please try again.');
+      }
+
+      // Sends one pick. Only the newest pick's response updates the UI; an older
+      // response just hands off to the queued pick.
+      function sendPickupDateSave(pick, resumed) {
+        savePickupDateInFlight = true;
+
+        function handOffToQueued() {
+          if (!queuedPickupSave) {
+            return false;
+          }
+          var next = queuedPickupSave;
+          queuedPickupSave = null;
+          sendPickupDateSave(next, false);
+          return true;
+        }
+
+        $.when(postPickupDate(pick.dateText)).then(function (response) {
+          savePickupDateInFlight = false;
+          if (handOffToQueued()) {
+            return;
+          }
+          if (!response || !response.success) {
+            failPickupDateSave(resumed);
+            return;
+          }
+
+          var display = (response.data && response.data.date_display) || pick.display;
+          writePendingPickupSave(null);
+          lastConfirmedPickup = { ymd: pick.ymd, display: display };
+          applyPickupDateLabel(pick.ymd, display);
+
+          if (isCartPage) {
+            // Keep sidebar hidden field in sync so a stray form POST cannot restore an old date.
+            var $dateInput = $('#dateInput');
+            if ($dateInput.length) {
+              $dateInput.val(pick.dateText);
+            }
+            // replace() avoids re-POSTing the cart calendar form (reload() replays the last POST).
+            // Spinner stays on until the reload.
+            setDateButtonSaving(true);
+            window.location.replace(window.location.pathname + window.location.search);
+            return;
+          }
+
+          setDateButtonSaving(false);
+
+          if (resumed) {
+            // Date is settled server-side now; hydrate count / bulk progress.
+            refreshHeaderUiState();
+            return;
+          }
+
+          if (response.data) {
+            var dateNotices = [];
+            if (response.data.delivery_toast) {
+              dateNotices.push(response.data.delivery_toast);
+            }
+            if (response.data.bulk_toast) {
+              dateNotices.push(response.data.bulk_toast);
+            }
+            showUtilityDeliveryToast(dateNotices);
+          }
+        }, function () {
+          savePickupDateInFlight = false;
+          if (handOffToQueued()) {
+            return;
+          }
+          failPickupDateSave(resumed);
+        });
+      }
+
+      // Pick → label + close immediately, spinner on the button until the server confirms.
       function saveDateAndUpdate(dateText, pickedDate) {
+        var pick = {
+          dateText: dateText,
+          ymd: ymdFromDate(pickedDate),
+          display: formatPickupLabelFromDate(pickedDate),
+        };
+
+        if (!savePickupDateInFlight) {
+          lastConfirmedPickup = readStoredPickupDate();
+        }
+
+        // Invalidates any in-flight header hydrate so it can't overwrite this pick.
+        pickupDateWriteGeneration += 1;
+        previewedPickupYmd = pick.ymd || '';
+        applyPickupDateLabel(pick.ymd, pick.display);
+        writePendingPickupSave(pick);
+        hideUtilityDateDropdown();
+        setDateButtonSaving(true);
+
         if (savePickupDateInFlight) {
+          queuedPickupSave = pick;
           return;
         }
-        savePickupDateInFlight = true;
+
+        sendPickupDateSave(pick, false);
+      }
+
+      // A pick from the previous page that wasn't confirmed before navigation. Re-send it
+      // (idempotent) before hydrating, so the header never flashes back to the old date.
+      // Returns true when a resume was started.
+      function resumePendingPickupSave() {
+        var pending = readPendingPickupSave();
+        if (!pending) {
+          return false;
+        }
         pickupDateWriteGeneration += 1;
-        var writeGeneration = pickupDateWriteGeneration;
-        var prevStored = readStoredPickupDate();
-        var optimistic = formatPickupLabelFromDate(pickedDate);
-        var storedYmd = ymdFromDate(pickedDate);
-
-        // Banner uses in-page period JSON — do not wait on the session save.
-        previewedPickupYmd = storedYmd || '';
-        applyPickupDateLabel(storedYmd, optimistic);
-        setUtilityBannerDateSaving(true);
-
-        $.ajax({
-          url: window.bontonData.ajaxUrl,
-          type: 'POST',
-          cache: false,
-          data: {
-            action: 'save_pickup_date',
-            nonce: window.bontonData.nonce,
-            date: dateText,
-          },
-          dataType: 'json',
-          timeout: 30000,
-        })
-          .done(function (response) {
-            if (writeGeneration !== pickupDateWriteGeneration) {
-              return;
-            }
-            if (!response || !response.success) {
-              savePickupDateInFlight = false;
-              setUtilityBannerDateSaving(false);
-              revertPickupDate(prevStored);
-              return;
-            }
-            var display = (response.data && response.data.date_display) || optimistic;
-            applyPickupDateLabel(storedYmd, display);
-            if (!isCartPage && response.data) {
-              var dateNotices = [];
-              if (response.data.delivery_toast) {
-                dateNotices.push(response.data.delivery_toast);
-              }
-              if (response.data.bulk_toast) {
-                dateNotices.push(response.data.bulk_toast);
-              }
-              showUtilityDeliveryToast(dateNotices);
-            }
-            if (isCartPage) {
-              // Keep sidebar hidden field in sync so a stray form POST cannot restore an old date.
-              var $dateInput = $('#dateInput');
-              if ($dateInput.length) {
-                $dateInput.val(dateText);
-              }
-              // replace() avoids re-POSTing the cart calendar form (reload() replays the last POST).
-              window.location.replace(window.location.pathname + window.location.search);
-              return;
-            }
-            setUtilityBannerDateSaving(false);
-            savePickupDateInFlight = false;
-            $dropdown.fadeOut(150);
-          })
-          .fail(function () {
-            if (writeGeneration !== pickupDateWriteGeneration) {
-              return;
-            }
-            savePickupDateInFlight = false;
-            setUtilityBannerDateSaving(false);
-            revertPickupDate(prevStored);
-          });
+        previewedPickupYmd = pending.ymd;
+        applyPickupDateLabel(pending.ymd, pending.display);
+        setDateButtonSaving(true);
+        sendPickupDateSave(pending, true);
+        return true;
       }
 
       function parseVacationYmdToDates(ymdList) {
@@ -604,6 +813,24 @@ export default {
         }, 100);
       }
 
+      // Push current startDate / selected date into an existing picker without the
+      // destroy + rebuild that initBootstrap() does (which flickered when the picker was open).
+      function applyPickerOptions() {
+        if (!$picker.length || !$picker.data('datepicker')) {
+          return;
+        }
+        var dp = utilityBannerDatepicker();
+        var wasIgnoring = ignorePickerChange;
+        ignorePickerChange = true;
+        dp.call($picker, 'setStartDate', startDate);
+        var selectedDate = $picker.data('selected-date');
+        var parts = selectedDate ? String(selectedDate).split('/') : [];
+        if (parts.length === 3) {
+          dp.call($picker, 'setDate', new Date(parts[2], parts[1] - 1, parts[0]));
+        }
+        ignorePickerChange = wasIgnoring;
+      }
+
       function applyUtilityBannerBulkProgress(progress) {
         var $banner = $('.utility-banner');
         if (!$banner.length) {
@@ -661,11 +888,7 @@ export default {
         applyUtilityBannerBulkProgress(data.bulk_discount_progress);
 
         if (typeof data.lead_time_hours !== 'undefined') {
-          leadHours = parseInt(data.lead_time_hours, 10) || 33;
-          if (window.bontonData) {
-            window.bontonData.needsExtraLeadTime = leadHours >= 57 ? 1 : 0;
-          }
-          startDate = dayjs().add(leadHours, 'hour').toDate();
+          setLeadHours(parseInt(data.lead_time_hours, 10) || 33);
         }
 
         var ymd = data.session_pickup_date || data.date_ymd || '';
@@ -681,10 +904,7 @@ export default {
         }
 
         applyPickupDateLabel(ymd, display);
-
-        if (typeof data.lead_time_hours !== 'undefined' || data.available_dates) {
-          initBootstrap();
-        }
+        applyPickerOptions();
       }
 
       function fetchHeaderUiState() {
@@ -752,6 +972,9 @@ export default {
 
       function refreshPickupCalendarState() {
         if (refreshInFlight) {
+          // Cart changed again mid-request: re-fetch once this one lands so an
+          // older response is never the last word.
+          refreshQueued = true;
           return refreshInFlight;
         }
 
@@ -762,7 +985,6 @@ export default {
               return;
             }
             applyUtilityBannerFromState(response.data);
-            calendarStateStale = false;
             $(document.body).trigger('bonton_pickup_calendar_state_updated', [response.data]);
           })
           .fail(function () {
@@ -773,6 +995,10 @@ export default {
           })
           .always(function () {
             refreshInFlight = null;
+            if (refreshQueued) {
+              refreshQueued = false;
+              refreshPickupCalendarState();
+            }
           });
 
         return refreshInFlight;
@@ -831,25 +1057,33 @@ export default {
       }
 
       function openUtilityDateDropdownWhenReady() {
-        var loadingCalendar = calendarStateStale || !!refreshInFlight;
-
         if ($dropdown.is(':visible')) {
-          if (loadingCalendar) {
+          // Ignore toggles while the fallback "Loading calendar…" overlay is up.
+          if ($dropdown.hasClass('is-saving')) {
             return;
           }
           hideUtilityDateDropdown();
           return;
         }
 
+        // Lead time from cookies (empty cart, or bonton_lead_hours matching the cart hash):
+        // open immediately with correct rules, no request.
+        var leadKnown = syncLeadTimeFromCookies();
+
         if (!$picker.data('datepicker')) {
           initBootstrap();
+        } else {
+          applyPickerOptions();
         }
         showUtilityDateDropdown();
 
-        if (!loadingCalendar) {
+        if (leadKnown) {
           return;
         }
 
+        // Fallback (cookie missing or for an older cart): block selection until the server
+        // confirms lead time, so a long-fermentation cart can't pick a too-early date.
+        // The response also sets the cookie, so the next open is instant.
         setUtilityBannerDateSaving(true, 'Loading calendar…');
         $.when(refreshInFlight || refreshPickupCalendarState()).always(function () {
           setUtilityBannerDateSaving(false);
@@ -859,11 +1093,24 @@ export default {
         });
       }
 
+      // Header state delivered by another response (background add-to-cart):
+      // bulk dots / date label without a separate hydrate request.
+      $(document.body).on('bonton_apply_header_state', function (_event, data) {
+        applyUtilityBannerFromState(data);
+      });
+
+      // Cart changed. Off the cart page, the lead-time cookie arrives with the add/remove
+      // response, so just re-read it (no extra request). The cart page's own calendar
+      // (cart.js) still needs the full rules from the server.
       $(document.body).on(
         'updated_wc_div removed_from_cart wc_cart_emptied added_to_cart',
         function () {
-          calendarStateStale = true;
-          refreshPickupCalendarState();
+          if (syncLeadTimeFromCookies()) {
+            applyPickerOptions();
+          }
+          if (isCartPage) {
+            refreshPickupCalendarState();
+          }
         }
       );
 
@@ -922,10 +1169,12 @@ export default {
         applyLimitedMenuNotice(previewedPickupYmd);
       });
 
-      // Fast hydrate on load (session date / bulk / cart count). Heavy calendar
-      // rules stay stale until the picker opens or the cart changes.
-      calendarStateStale = true;
-      refreshHeaderUiState();
+      // Fast hydrate on load (session date / bulk / cart count). Calendar lead time comes
+      // from cookies when the picker opens; full rules are only fetched as a fallback.
+      // An unconfirmed pick from the previous page is re-sent first (it hydrates after).
+      if (!resumePendingPickupSave()) {
+        refreshHeaderUiState();
+      }
 
       $(window).on('resize', positionDateDropdown);
 
@@ -936,8 +1185,9 @@ export default {
           if (stored && stored.ymd && stored.display) {
             applyPickupDateLabel(stored.ymd, stored.display);
           }
-          calendarStateStale = true;
-          refreshHeaderUiState();
+          if (savePickupDateInFlight || !resumePendingPickupSave()) {
+            refreshHeaderUiState();
+          }
         }
       });
     })();
@@ -1452,8 +1702,32 @@ export default {
         }
       });
 
-      $(document.body).on('added_to_cart removed_from_cart', function () {
+      // Count from the fragments the add/remove response already carries
+      // (add_to_cart_fragment() in filters.php). Only ask the server if they're missing.
+      function countFromFragments(fragments) {
+        if (!fragments) {
+          return null;
+        }
+        var html = fragments['#header-cart-count'] || fragments['.cart-icon__count'] || fragments['#mobile-cart-count'];
+        if (!html) {
+          return null;
+        }
+        var n = parseInt($('<div>').html(html).text(), 10);
+        return isNaN(n) ? null : n;
+      }
+
+      $(document.body).on('bonton_cart_count_sync', function () {
+        syncCartIconCount();
+      });
+
+      $(document.body).on('added_to_cart removed_from_cart', function (_event, fragments) {
         if ($('body').hasClass('woocommerce-cart')) {
+          return;
+        }
+
+        var count = countFromFragments(fragments);
+        if (count !== null) {
+          setCartIconCount(count);
           return;
         }
 
@@ -1479,6 +1753,159 @@ export default {
           }
           syncCartIconCount();
         }
+      });
+    })();
+
+    // --- Background add-to-cart (quick view + single product pages) ---
+    // The product form is posted exactly as a normal submit would send it (so WooCommerce
+    // and the add-ons / bundles / composites / min-max plugins validate as before), plus
+    // bonton_ajax_add=1 so the server answers with JSON instead of re-rendering the page
+    // (filters.php, wp_loaded:21). Anything unexpected falls back to a normal page load,
+    // never a second submit.
+    (function () {
+      if (!window.fetch || !window.FormData) {
+        return;
+      }
+
+      var toastTimer = null;
+
+      function showCartToast(messages) {
+        var html = (messages || []).filter(Boolean).join('<br>');
+        if (!html) {
+          html = 'Added to your cart.';
+        }
+        var $toast = $('#bonton-cart-toast');
+        if (!$toast.length) {
+          $toast = $('<div id="bonton-cart-toast" class="bonton-cart-toast" role="status" aria-live="polite"></div>');
+          $('body').append($toast);
+        }
+        $toast.html(html).addClass('is-visible');
+        if (toastTimer) {
+          window.clearTimeout(toastTimer);
+        }
+        toastTimer = window.setTimeout(function () {
+          $toast.removeClass('is-visible');
+        }, 5000);
+      }
+
+      function clearFormErrors($form) {
+        $form.siblings('.bonton-add-errors').remove();
+      }
+
+      function showFormErrors($form, errors) {
+        clearFormErrors($form);
+        var list = (errors || []).filter(Boolean);
+        if (!list.length) {
+          list = ['Sorry, we couldn’t add that to your cart. Please try again.'];
+        }
+        var $box = $('<ul class="woocommerce-error bonton-add-errors" role="alert"></ul>');
+        list.forEach(function (msg) {
+          $box.append($('<li></li>').html(msg));
+        });
+        $form.before($box);
+        if ($box[0].scrollIntoView) {
+          $box[0].scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+        }
+      }
+
+      function closeQuickView($form) {
+        if (!$form.closest('.pp_pic_holder').length) {
+          return;
+        }
+        $('body').removeClass('quickview-open');
+        if ($.prettyPhoto && $.prettyPhoto.close) {
+          $.prettyPhoto.close();
+        }
+      }
+
+      function setButtonLoading($button, on) {
+        $button.toggleClass('loading', on).prop('disabled', on);
+        if (on) {
+          $button.attr('aria-busy', 'true');
+        } else {
+          $button.removeAttr('aria-busy');
+        }
+      }
+
+      $(document).on('submit', '.quick-view form.cart', function (e) {
+        // Another script (e.g. add-ons field validation) already stopped this submit.
+        if (e.isDefaultPrevented()) {
+          return;
+        }
+
+        var form = this;
+        var $form = $(form);
+        var submitter = e.originalEvent && e.originalEvent.submitter;
+        var $button = submitter && $(submitter).is('.single_add_to_cart_button')
+          ? $(submitter)
+          : $form.find('.single_add_to_cart_button').first();
+
+        if ($button.hasClass('loading')) {
+          e.preventDefault(); // double click while the add is in flight
+          return;
+        }
+
+        var data = new FormData(form);
+        if (typeof data.has !== 'function') {
+          return; // very old browser: normal submit
+        }
+        // FormData(form) omits the clicked button; simple products carry add-to-cart there.
+        if (submitter && submitter.name && !data.has(submitter.name)) {
+          data.append(submitter.name, submitter.value);
+        } else if (!data.has('add-to-cart') && $button.attr('name') === 'add-to-cart') {
+          data.append('add-to-cart', $button.val());
+        }
+        if (!data.has('add-to-cart')) {
+          return; // unfamiliar form shape: let it submit normally
+        }
+        data.append('bonton_ajax_add', '1');
+
+        e.preventDefault();
+        clearFormErrors($form);
+        setButtonLoading($button, true);
+
+        window.fetch(form.action || window.location.href, {
+          method: 'POST',
+          body: data,
+          credentials: 'same-origin',
+          cache: 'no-store',
+        })
+          .then(function (res) {
+            var type = res.headers.get('content-type') || '';
+            if (res.redirected || type.indexOf('application/json') === -1) {
+              // A plugin redirected, or the page rendered normally. The add has
+              // already been processed, so load that page with a GET (no resubmit).
+              window.location.assign(res.url || window.location.href);
+              return null;
+            }
+            return res.json();
+          })
+          .then(function (resp) {
+            if (!resp) {
+              return;
+            }
+            setButtonLoading($button, false);
+
+            if (!resp.success) {
+              showFormErrors($form, resp.errors);
+              return;
+            }
+
+            // Same event WooCommerce fires for its AJAX adds: updates the counter from the
+            // fragments, refreshes the calendar's lead time, analytics listeners, etc.
+            $(document.body).trigger('added_to_cart', [resp.fragments, resp.cart_hash, $button]);
+            if (resp.header) {
+              $(document.body).trigger('bonton_apply_header_state', [resp.header]);
+            }
+            closeQuickView($form);
+            showCartToast(resp.messages);
+          })
+          .catch(function () {
+            setButtonLoading($button, false);
+            // Unknown whether the add landed: show an error and re-check the real count.
+            showFormErrors($form, ['We couldn’t confirm that was added. Please check your cart and try again.']);
+            $(document.body).trigger('bonton_cart_count_sync');
+          });
       });
     })();
 

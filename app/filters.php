@@ -66,6 +66,85 @@ function bonton_cart_lead_time_hours() {
 }
 
 /**
+ * Product needs long fermentation (57h lead time). Shared by WoocommerceCart and the lead-time cookie.
+ */
+function bonton_product_is_long_fermentation($product_id): bool {
+    return has_term(['long-fermentation'], 'product_tag', $product_id);
+}
+
+/**
+ * Product requires two days notice (57h lead time). Shared by WoocommerceCart and the lead-time cookie.
+ */
+function bonton_product_requires_two_days_notice($product_id): bool {
+    return (bool) get_field('requires_two_days_notice', $product_id);
+}
+
+/**
+ * Lightweight lead-time check (33 or 57). Same item filtering and per-product rules as
+ * WoocommerceCart::cartItemsData() / cartLeadTimeHours(), without the rest of that work.
+ */
+function bonton_cart_lead_time_hours_fast(): int {
+    if (!function_exists('WC') || !WC()->cart || WC()->cart->is_empty()) {
+        return 33;
+    }
+
+    foreach (WC()->cart->get_cart() as $cart_item_key => $cart_item) {
+        $_product = apply_filters('woocommerce_cart_item_product', $cart_item['data'], $cart_item, $cart_item_key);
+        $product_id = apply_filters('woocommerce_cart_item_product_id', $cart_item['product_id'], $cart_item, $cart_item_key);
+
+        if (!$_product || !$_product->exists() || $cart_item['quantity'] <= 0 || !apply_filters('woocommerce_cart_item_visible', true, $cart_item, $cart_item_key)) {
+            continue;
+        }
+
+        if (bonton_product_is_long_fermentation($product_id) || bonton_product_requires_two_days_notice($product_id)) {
+            return 57;
+        }
+    }
+
+    return 33;
+}
+
+/**
+ * Lead-time cookie for the header date picker: "<hours>|<cart hash>".
+ *
+ * Set alongside WooCommerce's own cart cookies (page loads and add-to-cart AJAX), so the
+ * picker can open instantly without asking the server. JS only trusts it when the hash
+ * matches the woocommerce_cart_hash cookie; otherwise it falls back to
+ * bonton_cart_pickup_calendar_state. Display hint only: the cart conflict check and the
+ * cart-page date POST still enforce lead time server-side.
+ */
+const BONTON_LEAD_TIME_COOKIE = 'bonton_lead_hours';
+
+function bonton_sync_lead_time_cookie() {
+    if (headers_sent() || !function_exists('WC') || !WC()->cart) {
+        return;
+    }
+
+    if (WC()->cart->is_empty()) {
+        if (isset($_COOKIE[BONTON_LEAD_TIME_COOKIE])) {
+            wc_setcookie(BONTON_LEAD_TIME_COOKIE, '', time() - HOUR_IN_SECONDS);
+            unset($_COOKIE[BONTON_LEAD_TIME_COOKIE]);
+        }
+        return;
+    }
+
+    $hash = WC()->cart->get_cart_hash();
+    $current = isset($_COOKIE[BONTON_LEAD_TIME_COOKIE]) ? (string) wp_unslash($_COOKIE[BONTON_LEAD_TIME_COOKIE]) : '';
+    $parts = explode('|', $current, 2);
+    if (count($parts) === 2 && $parts[1] === $hash) {
+        return; // Already describes this exact cart.
+    }
+
+    $value = bonton_cart_lead_time_hours_fast() . '|' . $hash;
+    wc_setcookie(BONTON_LEAD_TIME_COOKIE, $value);
+    $_COOKIE[BONTON_LEAD_TIME_COOKIE] = $value;
+}
+
+add_action('woocommerce_set_cart_cookies', function ($set) {
+    bonton_sync_lead_time_cookie();
+});
+
+/**
  * Add "… Continued" to the excerpt
  */
 add_filter('excerpt_more', function () {
@@ -517,12 +596,18 @@ function bonton_ajax_cart_pickup_calendar_state() {
     nocache_headers();
     header('Cache-Control: private, no-store, no-cache, must-revalidate, max-age=0');
 
+    // Heal / create the lead-time cookie so later picker opens skip this request.
+    bonton_sync_lead_time_cookie();
+
+    // One controller instance: cartItemsData() is memoized per instance, and the
+    // bonton_cart_* helpers each build their own (3x the per-item ACF work).
     $controller = new \App\Controllers\WoocommerceCart();
     $controller->cartItemsData();
+    $cart_empty = !function_exists('WC') || !WC()->cart || WC()->cart->is_empty();
 
     wp_send_json_success([
-        'lead_time_hours'         => bonton_cart_lead_time_hours(),
-        'earliest_pickup_date'    => bonton_cart_earliest_pickup_date_ymd(),
+        'lead_time_hours'         => $cart_empty ? 33 : $controller->cartLeadTimeHours(),
+        'earliest_pickup_date'    => $cart_empty ? '' : ($controller->earliestPickupDateJs() ?: ''),
         'session_pickup_date'     => $controller->sessionPickupDateJs() ?: '',
         'pickup_restriction'      => $controller->restrictedStartDateJs() ?: '',
         'pickup_restriction_end'  => $controller->restrictedEndDateJs() ?: '',
@@ -545,11 +630,11 @@ add_action('wp_ajax_nopriv_bonton_header_ui_state', 'App\\bonton_ajax_header_ui_
 add_action('wp_ajax_bonton_get_pickup_date', 'App\\bonton_ajax_header_ui_state');
 add_action('wp_ajax_nopriv_bonton_get_pickup_date', 'App\\bonton_ajax_header_ui_state');
 
-function bonton_ajax_header_ui_state() {
-    check_ajax_referer('bonton_nonce', 'nonce');
-    nocache_headers();
-    header('Cache-Control: private, no-store, no-cache, must-revalidate, max-age=0');
-
+/**
+ * Header state payload (date + cart count + bulk progress). Shared by the hydrate
+ * endpoint and the background add-to-cart response.
+ */
+function bonton_header_ui_state_payload(): array {
     $short = '';
     $ymd = '';
     if (function_exists('WC') && WC()->session) {
@@ -570,13 +655,77 @@ function bonton_ajax_header_ui_state() {
         $bulk = \App\Helpers\BulkPricing::get_progress();
     }
 
-    wp_send_json_success([
+    return [
         'date_display'           => $short,
         'date_ymd'               => $ymd ?: '',
         'count'                  => $count,
         'bulk_discount_progress' => $bulk,
-    ]);
+    ];
 }
+
+function bonton_ajax_header_ui_state() {
+    check_ajax_referer('bonton_nonce', 'nonce');
+    nocache_headers();
+    header('Cache-Control: private, no-store, no-cache, must-revalidate, max-age=0');
+
+    wp_send_json_success(bonton_header_ui_state_payload());
+}
+
+/**
+ * Background add-to-cart for quick view + single product forms (common.js).
+ *
+ * The browser posts the product form exactly as a normal submit would, plus
+ * bonton_ajax_add=1, so WooCommerce's own WC_Form_Handler::add_to_cart_action
+ * (wp_loaded:20) does the add and every add-on / bundle / composite / min-max
+ * validation still runs. Around it we isolate notices (:19) and then (:21) answer
+ * with JSON instead of rendering the whole page. If a plugin redirects after add,
+ * that redirect wins and the browser follows it.
+ */
+function bonton_is_ajax_add_request(): bool {
+    return ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST'
+        && !empty($_POST['bonton_ajax_add'])
+        && !empty($_REQUEST['add-to-cart']);
+}
+
+add_action('wp_loaded', function () {
+    if (!bonton_is_ajax_add_request() || !function_exists('WC') || !WC()->session) {
+        return;
+    }
+    // Park notices from earlier requests so only this add's notices are reported.
+    $GLOBALS['bonton_ajax_add_prior_notices'] = wc_get_notices();
+    wc_clear_notices();
+}, 19);
+
+add_action('wp_loaded', function () {
+    if (!bonton_is_ajax_add_request() || !function_exists('WC') || !WC()->cart || !WC()->session) {
+        return;
+    }
+
+    $notices = wc_get_notices();
+    wc_clear_notices();
+    if (!empty($GLOBALS['bonton_ajax_add_prior_notices'])) {
+        wc_set_notices($GLOBALS['bonton_ajax_add_prior_notices']);
+    }
+
+    $text = function ($list) {
+        return array_values(array_map(function ($notice) {
+            return wp_kses_post(is_array($notice) ? ($notice['notice'] ?? '') : (string) $notice);
+        }, (array) $list));
+    };
+    $errors = $text($notices['error'] ?? []);
+
+    nocache_headers();
+    header('Cache-Control: private, no-store, no-cache, must-revalidate, max-age=0');
+
+    wp_send_json([
+        'success'   => empty($errors),
+        'errors'    => $errors,
+        'messages'  => $text($notices['success'] ?? []),
+        'fragments' => add_to_cart_fragment([]),
+        'cart_hash' => WC()->cart->get_cart_hash(),
+        'header'    => bonton_header_ui_state_payload(),
+    ]);
+}, 21);
 
 // AJAX: Save pickup date to WC session (used by the global utility banner date picker)
 add_action('wp_ajax_save_pickup_date', 'App\ajax_save_pickup_date');

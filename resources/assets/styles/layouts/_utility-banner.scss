@@ -164,6 +164,12 @@
     opacity: 0.5;
   }
 
+  // Date picked, save in flight: caret becomes a spinner (common.js setDateButtonSaving).
+  &__date-btn.is-saving &__date-caret {
+    opacity: 0.9;
+    color: $highlight;
+  }
+
   &__date-picker-wrap {
     position: relative;
   }

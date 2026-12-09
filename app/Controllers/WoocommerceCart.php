@@ -246,14 +246,14 @@ class WoocommerceCart extends Controller
 
             // Long fermentation check
             $long_fermentation = false;
-            if (has_term(['long-fermentation'], 'product_tag', $product_id)) {
+            if (\App\bonton_product_is_long_fermentation($product_id)) {
                 $long_fermentation = true;
                 $this->_long_fermentation_in_cart = true;
             }
 
             // Two days notice check
             $two_days_notice = false;
-            if (get_field('requires_two_days_notice', $product_id)) {
+            if (\App\bonton_product_requires_two_days_notice($product_id)) {
                 $two_days_notice = true;
                 $this->_two_days_notice_in_cart = true;
             }

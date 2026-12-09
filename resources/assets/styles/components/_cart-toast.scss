@@ -1,0 +1,53 @@
+// Background add-to-cart feedback (common.js "Background add-to-cart").
+
+.bonton-cart-toast {
+  position: fixed;
+  left: 50%;
+  bottom: 1.25rem;
+  z-index: 100000;
+  width: max-content;
+  max-width: calc(100vw - 2rem);
+  padding: 0.75rem 1rem;
+  font-size: 0.875rem;
+  font-weight: 600;
+  line-height: 1.4;
+  color: $charcoal;
+  background: #fff;
+  border: solid 2px $highlight;
+  border-radius: 6px;
+  box-shadow: 0 8px 30px -6px rgba(0, 0, 0, 0.25);
+  opacity: 0;
+  visibility: hidden;
+  transform: translate(-50%, 0.5rem);
+  transition: opacity 0.2s ease, transform 0.2s ease, visibility 0s linear 0.2s;
+
+  &.is-visible {
+    opacity: 1;
+    visibility: visible;
+    transform: translate(-50%, 0);
+    transition: opacity 0.2s ease, transform 0.2s ease;
+  }
+
+  // WooCommerce's success message includes a "View cart" button link.
+  .button.wc-forward {
+    float: right;
+    margin-left: 0.75rem;
+    padding: 0.2rem 0.6rem;
+    font-size: 0.8125rem;
+  }
+}
+
+.bonton-add-errors {
+  margin: 0 0 1rem;
+  padding: 0.75rem 1rem;
+  list-style: none;
+  font-size: 0.875rem;
+  color: #8a1f11;
+  background: #fdf2f2;
+  border-left: 4px solid #c0392b;
+  border-radius: 4px;
+
+  li + li {
+    margin-top: 0.35rem;
+  }
+}
