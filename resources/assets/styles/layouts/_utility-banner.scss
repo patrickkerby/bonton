@@ -438,6 +438,11 @@
     gap: 3px;
   }
 
+  // Blackout pickup date (common.js applyUtilityBannerBulkProgress): dim the tracker.
+  &.is-bulk-unavailable &__progress {
+    opacity: 0.4;
+  }
+
   &__dot {
     width: 8px;
     height: 8px;

@@ -163,7 +163,8 @@ add_action('woocommerce_set_cart_cookies', function ($set) {
  * Header state cookie (bonton_hdr): mirrors what bonton_header_ui_state returns, so pages
  * render the utility banner (date, cart count, bulk-discount dots) without a request.
  *
- * Format: "1|<pickup Y-m-d>|<count>|<bulk enabled 0/1>|<units>|<tier>|<units to next>|<cart signature>"
+ * Format: "2|<pickup Y-m-d>|<count>|<bulk enabled 0/1>|<units>|<tier>|<units to next>|<cart signature>|<bulk unavailable reason>"
+ * (reason: 'blackout' or ''). Older "1|…" cookies are ignored and re-created on the next hydrate.
  *
  * Re-set wherever that state changes: WooCommerce cart cookie updates (adds, page loads,
  * cart emptied), pickup date saves, and the header endpoint itself (which also creates it
@@ -183,14 +184,14 @@ function bonton_sync_header_cookie(bool $force = false) {
     $ymd = (string) WC()->session->get('pickup_date_formatted');
 
     $current = isset($_COOKIE[BONTON_HEADER_COOKIE]) ? explode('|', (string) wp_unslash($_COOKIE[BONTON_HEADER_COOKIE])) : [];
-    if (!$force && count($current) === 8 && $current[1] === $ymd && $current[7] === $signature) {
+    if (!$force && count($current) === 9 && $current[0] === '2' && $current[1] === $ymd && $current[7] === $signature) {
         return; // Same cart, same date: nothing in the header changed.
     }
 
     $payload = bonton_header_ui_state_payload();
     $bulk = $payload['bulk_discount_progress'];
     $value = implode('|', [
-        '1',
+        '2',
         $payload['date_ymd'],
         (int) $payload['count'],
         !empty($bulk['enabled']) ? 1 : 0,
@@ -198,6 +199,7 @@ function bonton_sync_header_cookie(bool $force = false) {
         (int) ($bulk['current_tier'] ?? 0),
         round((float) ($bulk['units_to_next'] ?? 0), 2),
         $signature,
+        ($bulk['unavailable_reason'] ?? '') === 'blackout' ? 'blackout' : '',
     ]);
 
     wc_setcookie(BONTON_HEADER_COOKIE, $value, time() + 2 * DAY_IN_SECONDS);
@@ -729,7 +731,8 @@ function bonton_header_ui_state_payload(): array {
     }
 
     $count = 0;
-    $bulk = ['enabled' => false];
+    // Empty cart: still report a blackout date so the banner can say why bulk is off.
+    $bulk = ['enabled' => false, 'unavailable_reason' => \App\Helpers\BulkPricing::unavailable_reason()];
     // Skip cart/ACF work for date-only sessions (session cookie, empty cart).
     if (!empty($_COOKIE['woocommerce_items_in_cart']) && function_exists('WC') && WC()->cart) {
         $count = absint(WC()->cart->get_cart_contents_count());
@@ -841,6 +844,8 @@ function ajax_save_pickup_date() {
         'delivery_toast'        => $delivery_note['toast'],
         'delivery_note_variant' => $delivery_note['variant'],
         'bulk_toast'            => $bulk_note['toast'],
+        // Bulk progress depends on the date (blackout dates switch it off).
+        'bulk_discount_progress' => bonton_header_ui_state_payload()['bulk_discount_progress'],
     ]);
 }
 

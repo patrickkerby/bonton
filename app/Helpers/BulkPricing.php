@@ -73,6 +73,21 @@ class BulkPricing
         return $cache;
     }
 
+    /**
+     * Why bulk pricing is off for this session, for display: 'blackout' when the selected
+     * pickup date is a blackout date (program on), otherwise ''.
+     */
+    public static function unavailable_reason()
+    {
+        if (!self::program_is_on()) {
+            return '';
+        }
+
+        $session_date = (function_exists('WC') && WC()->session) ? WC()->session->get('pickup_date_formatted') : null;
+
+        return ($session_date && in_array($session_date, self::blackout_dates_ymd(), true)) ? 'blackout' : '';
+    }
+
     public static function is_enabled()
     {
         if (!self::program_is_on()) {
@@ -246,7 +261,7 @@ class BulkPricing
         }
 
         if (!self::is_enabled()) {
-            return $default;
+            return $default + ['unavailable_reason' => self::unavailable_reason()];
         }
 
         $roles = is_user_logged_in()

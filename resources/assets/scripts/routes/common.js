@@ -656,6 +656,10 @@ export default {
           }
 
           var display = (response.data && response.data.date_display) || pick.display;
+          // Bulk discount depends on the date (blackout dates switch it off).
+          if (response.data && response.data.bulk_discount_progress) {
+            applyUtilityBannerBulkProgress(response.data.bulk_discount_progress);
+          }
           writePendingPickupSave(null);
           lastConfirmedPickup = { ymd: pick.ymd, display: display };
           applyPickupDateLabel(pick.ymd, display);
@@ -850,11 +854,17 @@ export default {
           return;
         }
 
+        // Blackout pickup date: say so, instead of implying the cart needs more bread.
+        var unavailable = !!(progress && !progress.enabled && progress.unavailable_reason === 'blackout');
+        $banner.toggleClass('is-bulk-unavailable', unavailable);
+
         if (!progress || !progress.enabled) {
           $banner.attr('data-total-units', '0');
           $banner.find('.utility-banner__dot').removeClass('filled tier-reached');
           $banner.find('.utility-banner__milestone').removeClass('reached');
-          $banner.find('.utility-banner__bulk-label').text('Add bread for bulk savings');
+          $banner.find('.utility-banner__bulk-label').text(
+            unavailable ? 'Bulk discount not available this date' : 'Add bread for bulk savings'
+          );
           return;
         }
 
@@ -925,8 +935,8 @@ export default {
       function headerStateFromCookie() {
         var raw = readCookie('bonton_hdr');
         var p = raw ? raw.split('|') : [];
-        if (p.length !== 8 || p[0] !== '1') {
-          return null;
+        if (p.length !== 9 || p[0] !== '2') {
+          return null; // missing, or an older format: hydrate from the server instead
         }
         var ymd = p[1];
         var display = '';
@@ -944,6 +954,7 @@ export default {
             total_units: parseFloat(p[4]) || 0,
             current_tier: parseInt(p[5], 10) || 0,
             units_to_next: parseFloat(p[6]) || 0,
+            unavailable_reason: p[8] || '',
           },
         };
       }
@@ -1701,7 +1712,7 @@ export default {
         } catch (err) {
           return null;
         }
-        if (parts.length !== 8 || parts[0] !== '1') {
+        if (parts.length !== 9 || parts[0] !== '2') {
           return null;
         }
         var n = parseInt(parts[2], 10);
