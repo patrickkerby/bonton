@@ -570,20 +570,11 @@ function bonton_ajax_header_ui_state() {
         $bulk = \App\Helpers\BulkPricing::get_progress();
     }
 
-    $bulk_blackout_dates = [];
-    $bulk_blackout_template = '';
-    if (!bonton_is_wholesale_user() && \App\Helpers\BulkPricing::program_is_on()) {
-        $bulk_blackout_dates = \App\Helpers\BulkPricing::blackout_dates_ymd();
-        $bulk_blackout_template = bonton_bulk_discount_blackout_template();
-    }
-
     wp_send_json_success([
-        'date_display'            => $short,
-        'date_ymd'                => $ymd ?: '',
-        'count'                   => $count,
-        'bulk_discount_progress'  => $bulk,
-        'bulk_blackout_dates'     => $bulk_blackout_dates,
-        'bulk_blackout_template'  => $bulk_blackout_template,
+        'date_display'           => $short,
+        'date_ymd'               => $ymd ?: '',
+        'count'                  => $count,
+        'bulk_discount_progress' => $bulk,
     ]);
 }
 
