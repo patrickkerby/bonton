@@ -643,6 +643,52 @@ function bonton_delivery_note_for_pickup_date($pickup_ymd = null)
 }
 
 /**
+ * Sentence shown when the selected pickup date is a bulk-discount blackout.
+ */
+function bonton_bulk_discount_blackout_template()
+{
+    return __('Bulk Bread Discount is not available for %s. This discount will be effective after Christmas again.', 'sage');
+}
+
+/**
+ * Bulk-discount messaging for a selected pickup date.
+ *
+ * @param string|null $pickup_ymd Selected pickup date (Y-m-d), or null if none.
+ * @return array{variant: string, html: string, toast: string}
+ */
+function bonton_bulk_discount_note_for_pickup_date($pickup_ymd = null)
+{
+    $empty = [
+        'variant' => '',
+        'html'    => '',
+        'toast'   => '',
+    ];
+
+    if (!$pickup_ymd || bonton_is_wholesale_user() || !\App\Helpers\BulkPricing::program_is_on()) {
+        return $empty;
+    }
+
+    $pickup_ymd = bonton_normalize_date_to_ymd($pickup_ymd);
+    if (!$pickup_ymd || !in_array($pickup_ymd, \App\Helpers\BulkPricing::blackout_dates_ymd(), true)) {
+        return $empty;
+    }
+
+    $tz = new \DateTimeZone('America/Edmonton');
+    $pickup = \DateTime::createFromFormat('!Y-m-d', $pickup_ymd, $tz);
+    if (!$pickup) {
+        return $empty;
+    }
+
+    $line = sprintf(bonton_bulk_discount_blackout_template(), $pickup->format('l, F j'));
+
+    return [
+        'variant' => 'warning',
+        'html'    => $line,
+        'toast'   => $line,
+    ];
+}
+
+/**
  * Whether shipping address_1 / address_2 look like the old checkout split
  * (civic number in line 1, street name in line 2) rather than WooCommerce defaults
  * (full street in line 1, apartment in line 2).

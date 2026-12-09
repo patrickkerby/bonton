@@ -221,7 +221,35 @@ export default {
         return;
       }
       const picked = $picker.datepicker('getDate');
-      $(document.body).trigger('bonton_preview_pickup_date', [picked ? ymdFromPickerDate(picked) : '']);
+      const ymd = picked ? ymdFromPickerDate(picked) : '';
+      $(document.body).trigger('bonton_preview_pickup_date', [ymd]);
+      previewBulkDiscountNote(ymd);
+    }
+
+    function previewBulkDiscountNote(ymd) {
+      const $note = $('#cart-bulk-discount-note');
+      if (!$note.length) {
+        return;
+      }
+
+      let dates = [];
+      const raw = document.getElementById('bulk_discount_blackout_dates');
+      if (raw && raw.textContent.trim()) {
+        try {
+          dates = JSON.parse(raw.textContent.trim());
+        } catch (e) {
+          dates = [];
+        }
+      }
+
+      if (!Array.isArray(dates) || !ymd || dates.indexOf(ymd) === -1) {
+        $note.attr('hidden', true).text('');
+        return;
+      }
+
+      const human = dayjs(ymd, 'YYYY-MM-DD').format('dddd, MMMM D');
+      const template = $note.attr('data-template') || '';
+      $note.text(template.replace('%s', human)).removeAttr('hidden');
     }
 
     function syncDateInputFromPicker($picker, $input) {

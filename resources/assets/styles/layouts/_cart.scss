@@ -276,6 +276,10 @@ body:not(.woocommerce-order-received) ul.woocommerce-thankyou-order-details li {
       color: $charcoal;
     }
   }
+
+  .cart-bulk-note {
+    margin-top: 0.45rem;
+  }
 }
 
 @include media-breakpoint-down(sm) {

@@ -96,6 +96,20 @@
         <a href="" data-toggle="modal" data-target="#delivery" class="shipping-info shipping-info--mobile"><i class="fas fa-circle-info"></i></a>
       </p>
 
+      @unless($is_wholesale_user)
+        @php
+          $cart_bulk_note = \App\bonton_bulk_discount_note_for_pickup_date($session_formatted ?? null);
+        @endphp
+        @if(\App\Helpers\BulkPricing::program_is_on())
+          <p
+            class="small cart-delivery-note cart-bulk-note cart-delivery-note--warning"
+            id="cart-bulk-discount-note"
+            data-template="{{ \App\bonton_bulk_discount_blackout_template() }}"
+            @if($cart_bulk_note['html'] === '') hidden @endif
+          >{{ $cart_bulk_note['html'] }}</p>
+        @endif
+      @endunless
+
       <div class="acf-form-submit">
         <input type="submit" name="bonton_set_pickup_date" class="acf-button button button-primary button-large" value="{{ $datetime_button_copy }}">
         <span class="acf-spinner"></span>

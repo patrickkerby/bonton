@@ -416,7 +416,8 @@ export default {
       var deliveryToastTimer = null;
 
       function showUtilityDeliveryToast(message) {
-        if (!message) {
+        var text = Array.isArray(message) ? message.filter(Boolean).join('\n\n') : message;
+        if (!text) {
           return;
         }
 
@@ -431,7 +432,7 @@ export default {
           $host.append($toast);
         }
 
-        $toast.text(message).addClass('is-visible');
+        $toast.text(text).addClass('is-visible');
 
         if (deliveryToastTimer) {
           window.clearTimeout(deliveryToastTimer);
@@ -491,8 +492,15 @@ export default {
             }
             var display = (response.data && response.data.date_display) || optimistic;
             applyPickupDateLabel(storedYmd, display);
-            if (!isCartPage && response.data && response.data.delivery_toast) {
-              showUtilityDeliveryToast(response.data.delivery_toast);
+            if (!isCartPage && response.data) {
+              var dateNotices = [];
+              if (response.data.delivery_toast) {
+                dateNotices.push(response.data.delivery_toast);
+              }
+              if (response.data.bulk_toast) {
+                dateNotices.push(response.data.bulk_toast);
+              }
+              showUtilityDeliveryToast(dateNotices);
             }
             if (isCartPage) {
               // Keep sidebar hidden field in sync so a stray form POST cannot restore an old date.

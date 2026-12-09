@@ -11,4 +11,5 @@
     <div id="available_dates_in_cart">{!! json_encode($all_available_dates) !!}</div>
   @endif
   <div id="pickup_vacation_dates_in_cart">{!! json_encode($pickup_vacation_dates) !!}</div>
+  <div id="bulk_discount_blackout_dates">{!! json_encode(\App\bonton_is_wholesale_user() || !\App\Helpers\BulkPricing::program_is_on() ? [] : \App\Helpers\BulkPricing::blackout_dates_ymd()) !!}</div>
 </div>

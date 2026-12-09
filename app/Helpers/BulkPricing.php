@@ -26,25 +26,62 @@ class BulkPricing
      * Check whether the bulk discount feature is currently enabled,
      * accounting for ACF toggle and blackout dates.
      */
+    public static function program_is_on()
+    {
+        return (bool) get_field('bulk_discount', 'option');
+    }
+
+    /**
+     * Blackout dates from the Bulk Discount options repeater, as Y-m-d.
+     *
+     * @return string[]
+     */
+    public static function blackout_dates_ymd()
+    {
+        static $cache = null;
+
+        if ($cache !== null) {
+            return $cache;
+        }
+
+        $cache = [];
+        $rows = get_field('bulk_discount_blackout_dates', 'option');
+        if (!is_array($rows)) {
+            return $cache;
+        }
+
+        foreach ($rows as $row) {
+            if (!is_array($row) || empty($row['date'])) {
+                continue;
+            }
+
+            // ACF returns d/m/Y; the session stores Y-m-d.
+            $parsed = \DateTime::createFromFormat('!d/m/Y', $row['date']);
+            if ($parsed) {
+                $cache[] = $parsed->format('Y-m-d');
+                continue;
+            }
+
+            if (function_exists('\\App\\bonton_normalize_date_to_ymd')) {
+                $ymd = \App\bonton_normalize_date_to_ymd($row['date']);
+                if ($ymd) {
+                    $cache[] = $ymd;
+                }
+            }
+        }
+
+        return $cache;
+    }
+
     public static function is_enabled()
     {
-        $enabled = get_field('bulk_discount', 'option');
-        if (!$enabled) {
+        if (!self::program_is_on()) {
             return false;
         }
 
-        $blackout_dates = get_field('bulk_discount_blackout_dates', 'option');
-        if ($blackout_dates) {
-            // ACF returns d/m/Y; the session stores Y-m-d, so normalize before comparing.
-            $blackout_array = array_filter(array_map(function ($b) {
-                $date = \DateTime::createFromFormat('!d/m/Y', $b['date']);
-                return $date ? $date->format('Y-m-d') : null;
-            }, $blackout_dates));
-
-            $session_date = WC()->session ? WC()->session->get('pickup_date_formatted') : null;
-            if ($session_date && in_array($session_date, $blackout_array)) {
-                return false;
-            }
+        $session_date = WC()->session ? WC()->session->get('pickup_date_formatted') : null;
+        if ($session_date && in_array($session_date, self::blackout_dates_ymd(), true)) {
+            return false;
         }
 
         return true;
