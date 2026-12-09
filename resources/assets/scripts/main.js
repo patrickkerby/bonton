@@ -17,6 +17,11 @@ if (typeof jQuery !== 'undefined' && jQuery.fn.datepicker && jQuery.fn.datepicke
 // Import everything from autoload
 import './autoload/**/*'
 
+// Instagram feed: hold its per-image thumbnail requests until the feed is near the
+// viewport and run them one at a time. Installed now, before the plugin's window.load.
+import queueInstagramImageRequests from './util/instagramRequestQueue';
+queueInstagramImageRequests();
+
 // import local dependencies
 import Router from './util/Router';
 import common from './routes/common';
