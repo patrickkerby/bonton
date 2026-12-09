@@ -263,6 +263,8 @@ export default {
       var queuedPickupSave = null;
       // Last date the server confirmed; failed saves revert to this.
       var lastConfirmedPickup = null;
+      // Header hydrate was deferred behind a resumed save; run it when the save chain settles.
+      var hydrateAfterSave = false;
       var PICKUP_DATE_STORAGE_KEY = 'bonton_pickup_date';
       // Pick not yet confirmed by the server. Survives navigation so the next page
       // re-sends it instead of letting header hydration flash the old date back.
@@ -612,7 +614,8 @@ export default {
       function failPickupDateSave(resumed) {
         writePendingPickupSave(null);
         setDateButtonSaving(false);
-        if (resumed) {
+        if (resumed || hydrateAfterSave) {
+          hydrateAfterSave = false;
           // Previous page's pick: we don't know what was confirmed, so ask the server.
           refreshHeaderUiState();
         } else {
@@ -666,9 +669,12 @@ export default {
 
           setDateButtonSaving(false);
 
-          if (resumed) {
+          if (hydrateAfterSave) {
             // Date is settled server-side now; hydrate count / bulk progress.
+            hydrateAfterSave = false;
             refreshHeaderUiState();
+          }
+          if (resumed) {
             return;
           }
 
@@ -731,6 +737,7 @@ export default {
         previewedPickupYmd = pending.ymd;
         applyPickupDateLabel(pending.ymd, pending.display);
         setDateButtonSaving(true);
+        hydrateAfterSave = true;
         sendPickupDateSave(pending, true);
         return true;
       }
@@ -933,11 +940,15 @@ export default {
 
         headerUiInFlight = fetchHeaderUiState()
           .done(function (response) {
-            if (requestGeneration !== pickupDateWriteGeneration) {
-              return;
-            }
             if (!response || !response.success || !response.data) {
               $btn.attr('aria-busy', 'false');
+              return;
+            }
+            if (requestGeneration !== pickupDateWriteGeneration) {
+              // A date was picked after this request started: its date is stale,
+              // but cart count and bulk-discount progress are still current.
+              applyUtilityBannerBulkProgress(response.data.bulk_discount_progress);
+              $(document.body).trigger('bonton_header_ui_state_updated', [response.data]);
               return;
             }
             applyUtilityBannerFromState(response.data);
@@ -1708,7 +1719,7 @@ export default {
         if (!fragments) {
           return null;
         }
-        var html = fragments['#header-cart-count'] || fragments['.cart-icon__count'] || fragments['#mobile-cart-count'];
+        var html = fragments['#header-cart-count'] || fragments['#mobile-cart-count'] || fragments['.cart-icon__count:not([id])'];
         if (!html) {
           return null;
         }
@@ -1720,9 +1731,27 @@ export default {
         syncCartIconCount();
       });
 
+      function headerStateFromFragments(fragments) {
+        var html = fragments && fragments['div.bonton-header-state-fragment'];
+        if (!html) {
+          return null;
+        }
+        try {
+          return JSON.parse($('<div>').html(html).children().first().attr('data-state') || 'null');
+        } catch (err) {
+          return null;
+        }
+      }
+
       $(document.body).on('added_to_cart removed_from_cart', function (_event, fragments) {
         if ($('body').hasClass('woocommerce-cart')) {
           return;
+        }
+
+        // Bulk-discount dots (+ date) from the same response, for every add path.
+        var headerState = headerStateFromFragments(fragments);
+        if (headerState) {
+          $(document.body).trigger('bonton_apply_header_state', [headerState]);
         }
 
         var count = countFromFragments(fragments);
@@ -1893,10 +1922,8 @@ export default {
 
             // Same event WooCommerce fires for its AJAX adds: updates the counter from the
             // fragments, refreshes the calendar's lead time, analytics listeners, etc.
+            // Header state (bulk dots) arrives in the fragments; see the counter module.
             $(document.body).trigger('added_to_cart', [resp.fragments, resp.cart_hash, $button]);
-            if (resp.header) {
-              $(document.body).trigger('bonton_apply_header_state', [resp.header]);
-            }
             closeQuickView($form);
             showCartToast(resp.messages);
           })

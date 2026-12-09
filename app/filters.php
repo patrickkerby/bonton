@@ -352,9 +352,16 @@ add_filter( 'woocommerce_add_to_cart_fragments', __NAMESPACE__ . '\\add_to_cart_
 function add_to_cart_fragment( $fragments ) {
     $count = absint( WC()->cart->get_cart_contents_count() );
 
-    $fragments['.cart-icon__count'] = '<span class="cart-icon__count">' . $count . '</span>';
+    // :not([id]) so this doesn't replace (and strip the id from) the two counters below.
+    $fragments['.cart-icon__count:not([id])'] = '<span class="cart-icon__count">' . $count . '</span>';
     $fragments['#header-cart-count'] = '<span class="cart-icon__count" id="header-cart-count">' . $count . '</span>';
     $fragments['#mobile-cart-count'] = '<span class="cart-icon__count" id="mobile-cart-count">' . $count . '</span>';
+
+    // Header state (count + bulk-discount dots + date) rides along with every cart
+    // mutation response, whichever plugin/button made it. No element matches this
+    // selector, so WooCommerce's fragment swap ignores it; common.js reads data-state.
+    $fragments['div.bonton-header-state-fragment'] = '<div class="bonton-header-state-fragment" hidden data-state="'
+        . esc_attr(wp_json_encode(bonton_header_ui_state_payload())) . '"></div>';
 
     return $fragments;
 }
@@ -723,7 +730,6 @@ add_action('wp_loaded', function () {
         'messages'  => $text($notices['success'] ?? []),
         'fragments' => add_to_cart_fragment([]),
         'cart_hash' => WC()->cart->get_cart_hash(),
-        'header'    => bonton_header_ui_state_payload(),
     ]);
 }, 21);
 
