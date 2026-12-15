@@ -284,6 +284,20 @@ function bonton_checkout_health_command($args, $assoc_args)
         }
     }
 
+    $gateway = isset($report['gateway']) ? $report['gateway'] : null;
+    if (is_array($gateway) && !empty($gateway['receipts'])) {
+        \WP_CLI::log('');
+        \WP_CLI::log(sprintf('Gateway receipts since %s: %d (%d preloads, %d reversals)', gmdate('Y-m-d H:i', $gateway['since']), $gateway['receipts'], $gateway['preloads'], $gateway['reversals']));
+        foreach ($gateway['receipt_kinds'] as $kind => $count) {
+            \WP_CLI::log(sprintf('  %4d  %s', $count, bonton_gateway_diag_kind_label($kind)));
+        }
+        $age = $gateway['failed_receipt_age'];
+        \WP_CLI::log(sprintf('  failed receipts — ticket age <60s %d · 60-300s %d · 300-600s %d · >600s %d · no preload seen %d', $age['under_60s'], $age['60_300s'], $age['300_600s'], $age['over_600s'], $age['no_preload_seen']));
+        \WP_CLI::log(sprintf('  failed receipts — billing changed since preload %d (same %d, unknown %d) · total changed %d · ticket reused %d · order now paid %d of %d',
+            $gateway['failed_receipt_billing']['mismatch'], $gateway['failed_receipt_billing']['match'], $gateway['failed_receipt_billing']['unknown'],
+            $gateway['failed_receipt_total']['mismatch'], $gateway['failed_receipt_reused'], $gateway['failed_receipt_now_paid'], $gateway['failed_receipt_orders']));
+    }
+
     \WP_CLI::success('Done (' . $build . '). The dashboard widget uses this cached report.');
 }
 
@@ -401,6 +415,7 @@ function bonton_checkout_health_build_incremental(array $cached, $assoc_args = [
         'build'                => 'incremental',
         'generated_at'         => $now->format(DATE_ATOM),
         'retention'            => bonton_checkout_health_retention(),
+        'gateway'              => function_exists(__NAMESPACE__ . '\\bonton_gateway_diag_summary') ? bonton_gateway_diag_summary($start, $end) : null,
         'shipped_at'           => $shipped->format(DATE_ATOM),
         'timezone'             => BONTON_CHECKOUT_HEALTH_TZ,
         'range'                => [
@@ -460,6 +475,7 @@ function bonton_checkout_health_assemble_report(\DateTime $start, \DateTime $end
         'build'                => $build,
         'generated_at'         => $now->format(DATE_ATOM),
         'retention'            => bonton_checkout_health_retention(),
+        'gateway'              => function_exists(__NAMESPACE__ . '\\bonton_gateway_diag_summary') ? bonton_gateway_diag_summary($start, $end) : null,
         'shipped_at'           => $shipped->format(DATE_ATOM),
         'timezone'             => BONTON_CHECKOUT_HEALTH_TZ,
         'range'                => [
@@ -850,6 +866,8 @@ function bonton_checkout_health_admin_page()
             echo '</ul>';
         }
     }
+
+    bonton_checkout_health_echo_gateway(isset($report['gateway']) ? $report['gateway'] : null);
 
     $retention = isset($report['retention']) && is_array($report['retention']) ? $report['retention'] : [];
     if ($retention) {
@@ -2112,4 +2130,55 @@ function bonton_checkout_health_retention()
     }
 
     return $out;
+}
+
+function bonton_checkout_health_echo_gateway($gateway)
+{
+    echo '<h2>Gateway responses</h2>';
+    if (!is_array($gateway) || empty($gateway['receipts']) && empty($gateway['preloads'])) {
+        echo '<p>No gateway diagnostics logged yet. Each Moneris request is logged from the December 2026 update on; this section fills in as customers check out.</p>';
+        return;
+    }
+
+    $tz = new \DateTimeZone(BONTON_CHECKOUT_HEALTH_TZ);
+    $since = (new \DateTime('@' . intval($gateway['since'])))->setTimezone($tz);
+    echo '<p>From Moneris\'s own responses since ' . esc_html($since->format('M j, Y g:ia')) . '. A receipt is the server asking Moneris for the result after the customer finishes the payment form, so each receipt is one payment attempt. "Bank approved" is before the plugin\'s fraud rules, which reversed ' . intval($gateway['reversals']) . ' authorizations in this period.</p>';
+
+    echo '<table class="widefat striped" style="max-width:40rem;margin-bottom:1em;"><thead><tr><th>Receipt outcome</th><th>Attempts</th></tr></thead><tbody>';
+    foreach ($gateway['receipt_kinds'] as $kind => $count) {
+        echo '<tr><td>' . esc_html(bonton_gateway_diag_kind_label($kind)) . '</td><td>' . intval($count) . '</td></tr>';
+    }
+    echo '<tr><td><strong>All receipts</strong></td><td><strong>' . intval($gateway['receipts']) . '</strong></td></tr>';
+    echo '</tbody></table>';
+
+    $failed = array_sum($gateway['failed_receipt_age']);
+    if ($failed > 0) {
+        $age = $gateway['failed_receipt_age'];
+        $billing = $gateway['failed_receipt_billing'];
+        $total = $gateway['failed_receipt_total'];
+        echo '<p><strong>Receipts that returned no transaction (' . intval($failed) . '):</strong></p><ul style="list-style:disc;margin-left:2em;">';
+        echo '<li>Ticket age when the receipt was requested: under 1 min ' . intval($age['under_60s']) . ' · 1–5 min ' . intval($age['60_300s']) . ' · 5–10 min ' . intval($age['300_600s']) . ' · over 10 min ' . intval($age['over_600s']) . ' · ticket created in another session or before logging began ' . intval($age['no_preload_seen']) . '.</li>';
+        echo '<li>Billing address changed between the ticket and the order: ' . intval($billing['mismatch']) . ' (unchanged ' . intval($billing['match']) . ', unknown ' . intval($billing['unknown']) . '). Order total changed: ' . intval($total['mismatch']) . ' (unchanged ' . intval($total['match']) . ').</li>';
+        echo '<li>Same ticket sent for a receipt more than once: ' . intval($gateway['failed_receipt_reused']) . '.</li>';
+        echo '<li>' . intval($gateway['failed_receipt_now_paid']) . ' of ' . intval($gateway['failed_receipt_orders']) . ' orders with such a receipt are now paid (same order).</li>';
+        echo '</ul>';
+    }
+
+    if (!empty($gateway['preload_errors'])) {
+        $parts = [];
+        foreach ($gateway['preload_errors'] as $kind => $count) {
+            $parts[] = intval($count) . ' ' . bonton_gateway_diag_kind_label($kind);
+        }
+        echo '<p>Ticket preloads: ' . intval($gateway['preloads']) . ', of which failed: ' . esc_html(implode(' · ', $parts)) . '.</p>';
+    } else {
+        echo '<p>Ticket preloads: ' . intval($gateway['preloads']) . ', none failed.</p>';
+    }
+
+    if (!empty($gateway['tds_status'])) {
+        $parts = [];
+        foreach ($gateway['tds_status'] as $status => $count) {
+            $parts[] = intval($count) . ' ' . $status;
+        }
+        echo '<p>3-D Secure status on receipts: ' . esc_html(implode(' · ', $parts)) . '.</p>';
+    }
 }
