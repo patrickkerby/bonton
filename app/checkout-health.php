@@ -1096,7 +1096,17 @@ function bonton_checkout_health_fill_orders(array $weeks, \DateTime $start, \Dat
         }
 
         $paged++;
-    } while (count($orders) === $batch);
+        $more = count($orders) === $batch;
+        unset($orders, $order);
+
+        // Each loaded order stays in the object cache's in-memory copy for
+        // the whole request. Over months of orders that passes the 256 MB
+        // FPM limit, so drop it after each batch. The persistent cache is
+        // untouched.
+        if (function_exists('wp_cache_flush_runtime') && (!function_exists('wp_cache_supports') || wp_cache_supports('flush_runtime'))) {
+            wp_cache_flush_runtime();
+        }
+    } while ($more);
 
     foreach ($weeks as $key => $week) {
         if ($key === '_sample' || $key === '_split') {
