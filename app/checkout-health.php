@@ -982,41 +982,30 @@ function bonton_checkout_health_fill_orders(array $weeks, \DateTime $start, \Dat
         }
     }
 
-    $paged = 1;
-    $batch = 100;
+    $statuses = array_merge($paid_statuses, $fail_statuses);
+    $offset   = 0;
+    $batch    = 2000;
+    $loaded   = 0;
     do {
-        $orders = wc_get_orders([
-            'limit'        => $batch,
-            'paged'        => $paged,
-            // Orders only: without this, refunds come back too, and their
-            // "completed" status counted them as paid orders.
-            'type'         => 'shop_order',
-            'status'       => array_merge($paid_statuses, $fail_statuses),
-            'date_created' => $start->format('Y-m-d H:i:s') . '...' . $end->format('Y-m-d H:i:s'),
-            'orderby'      => 'date',
-            'order'        => 'ASC',
-            'return'       => 'objects',
-        ]);
+        // Plain rows, not order objects: paid orders only need these four
+        // fields, and loading every order object over months of orders ran
+        // out of memory (object caches keep each one for the whole request).
+        $rows = bonton_checkout_health_order_rows($start, $end, $statuses, $batch, $offset);
+        $offset += $batch;
 
-        foreach ($orders as $order) {
-            if (!($order instanceof \WC_Order)) {
-                continue;
-            }
-            $created = $order->get_date_created();
-            if (!$created) {
-                continue;
-            }
-            $local = clone $created;
-            $local->setTimezone($tz);
+        foreach ($rows as $row) {
+            $created_ts = $row['created'];
+            $local = (new \DateTime('@' . $created_ts))->setTimezone($tz);
             $week  = $local->format('o-\WW');
             if (!isset($weeks[$week])) {
                 continue;
             }
 
-            $side   = $created->getTimestamp() >= $shipped_ts ? 'after' : 'before';
-            $status = $order->get_status();
-            $method = $order->get_payment_method() ?: 'none';
-            $notes  = isset($failure_notes[$order->get_id()]) ? $failure_notes[$order->get_id()] : [];
+            $id     = $row['id'];
+            $side   = $created_ts >= $shipped_ts ? 'after' : 'before';
+            $status = $row['status'];
+            $method = $row['payment_method'] !== '' ? $row['payment_method'] : 'none';
+            $notes  = isset($failure_notes[$id]) ? $failure_notes[$id] : [];
 
             if (in_array($status, $paid_statuses, true)) {
                 $weeks[$week]['paid']++;
@@ -1045,7 +1034,7 @@ function bonton_checkout_health_fill_orders(array $weeks, \DateTime $start, \Dat
 
             // Legacy columns: same single-bucket classifier as earlier
             // snapshots, now over the full note text.
-            $blob  = bonton_checkout_health_order_note_blob($order);
+            $blob  = bonton_checkout_health_order_note_blob($id);
             $class = bonton_checkout_health_classify_text($blob);
             if ($class === 'avs_address') {
                 $weeks[$week]['avs_address']++;
@@ -1064,7 +1053,16 @@ function bonton_checkout_health_fill_orders(array $weeks, \DateTime $start, \Dat
             $bucket = bonton_checkout_health_fail_bucket($class);
             $split[$side]['by_class'][$bucket]++;
 
-            $evidence = bonton_checkout_health_order_evidence($order, $notes);
+            // Only failed orders are loaded as objects, for their AVS/CVD meta.
+            $order = function_exists('wc_get_order') ? wc_get_order($id) : null;
+            $evidence = $order instanceof \WC_Order
+                ? bonton_checkout_health_order_evidence($order, $notes)
+                : bonton_checkout_health_order_evidence(null, $notes);
+            unset($order);
+            if (++$loaded % 100 === 0) {
+                bonton_checkout_health_release_memory();
+            }
+
             $primary  = $evidence['primary'];
             if (!isset($weeks[$week]['by_primary']) || !is_array($weeks[$week]['by_primary'])) {
                 $weeks[$week]['by_primary'] = [];
@@ -1077,7 +1075,7 @@ function bonton_checkout_health_fill_orders(array $weeks, \DateTime $start, \Dat
 
             if ($detail_limit > 0) {
                 $sample[] = [
-                    'id'             => $order->get_id(),
+                    'id'             => $id,
                     'date'           => $local->format(DATE_ATOM),
                     'period'         => $side,
                     'status'         => $status,
@@ -1095,17 +1093,9 @@ function bonton_checkout_health_fill_orders(array $weeks, \DateTime $start, \Dat
             }
         }
 
-        $paged++;
-        $more = count($orders) === $batch;
-        unset($orders, $order);
-
-        // Each loaded order stays in the object cache's in-memory copy for
-        // the whole request. Over months of orders that passes the 256 MB
-        // FPM limit, so drop it after each batch. The persistent cache is
-        // untouched.
-        if (function_exists('wp_cache_flush_runtime') && (!function_exists('wp_cache_supports') || wp_cache_supports('flush_runtime'))) {
-            wp_cache_flush_runtime();
-        }
+        $more = count($rows) === $batch;
+        unset($rows);
+        bonton_checkout_health_release_memory();
     } while ($more);
 
     foreach ($weeks as $key => $week) {
@@ -1124,6 +1114,80 @@ function bonton_checkout_health_fill_orders(array $weeks, \DateTime $start, \Dat
     return $weeks;
 }
 
+/**
+ * Orders created in [$start, $end] with one of $statuses, as plain rows:
+ * id, status (no wc- prefix), created (UTC timestamp), payment_method.
+ * Orders only, never refunds. Reads the HPOS table when it is the
+ * authoritative store, otherwise posts + postmeta.
+ *
+ * @return array<int, array{id:int, status:string, created:int, payment_method:string}>
+ */
+function bonton_checkout_health_order_rows(\DateTime $start, \DateTime $end, array $statuses, $limit, $offset)
+{
+    global $wpdb;
+
+    $start_gmt = (clone $start)->setTimezone(new \DateTimeZone('UTC'))->format('Y-m-d H:i:s');
+    $end_gmt   = (clone $end)->setTimezone(new \DateTimeZone('UTC'))->format('Y-m-d H:i:s');
+    $wc_status = array_map(function ($status) {
+        return 'wc-' . $status;
+    }, $statuses);
+    $in = implode(',', array_fill(0, count($wc_status), '%s'));
+
+    $hpos = class_exists('\Automattic\WooCommerce\Utilities\OrderUtil')
+        && \Automattic\WooCommerce\Utilities\OrderUtil::custom_orders_table_usage_is_enabled();
+
+    if ($hpos) {
+        $table = $wpdb->prefix . 'wc_orders';
+        $sql = "SELECT id, status, date_created_gmt AS created, payment_method
+                FROM {$table}
+                WHERE type = 'shop_order'
+                  AND status IN ({$in})
+                  AND date_created_gmt BETWEEN %s AND %s
+                ORDER BY date_created_gmt ASC, id ASC
+                LIMIT %d OFFSET %d";
+    } else {
+        $sql = "SELECT p.ID AS id, p.post_status AS status, p.post_date_gmt AS created, COALESCE(pm.meta_value, '') AS payment_method
+                FROM {$wpdb->posts} p
+                LEFT JOIN {$wpdb->postmeta} pm ON pm.post_id = p.ID AND pm.meta_key = '_payment_method'
+                WHERE p.post_type = 'shop_order'
+                  AND p.post_status IN ({$in})
+                  AND p.post_date_gmt BETWEEN %s AND %s
+                ORDER BY p.post_date_gmt ASC, p.ID ASC
+                LIMIT %d OFFSET %d";
+    }
+
+    $args = array_merge($wc_status, [$start_gmt, $end_gmt, intval($limit), intval($offset)]);
+    // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared
+    $results = $wpdb->get_results($wpdb->prepare($sql, $args), ARRAY_A);
+
+    $out = [];
+    foreach ((array) $results as $r) {
+        $ts = strtotime($r['created'] . ' UTC');
+        if ($ts === false) {
+            continue;
+        }
+        $status = (string) $r['status'];
+        $out[] = [
+            'id'             => (int) $r['id'],
+            'status'         => strpos($status, 'wc-') === 0 ? substr($status, 3) : $status,
+            'created'        => $ts,
+            'payment_method' => (string) $r['payment_method'],
+        ];
+    }
+
+    return $out;
+}
+
+/**
+ * Drop in-memory object cache copies where the cache supports it.
+ */
+function bonton_checkout_health_release_memory()
+{
+    if (function_exists('wp_cache_flush_runtime') && (!function_exists('wp_cache_supports') || wp_cache_supports('flush_runtime'))) {
+        wp_cache_flush_runtime();
+    }
+}
+
 function bonton_checkout_health_count_method(array &$row, $method, $field)
 {
     if (!isset($row['by_method'][$method])) {
@@ -1138,10 +1202,11 @@ function bonton_checkout_health_count_method(array &$row, $method, $field)
  */
 function bonton_checkout_health_order_note_blob($order)
 {
+    $order_id = is_object($order) ? $order->get_id() : (int) $order;
     $parts = [];
     if (function_exists('wc_get_order_notes')) {
         $notes = wc_get_order_notes([
-            'order_id' => $order->get_id(),
+            'order_id' => $order_id,
             'type'     => 'internal',
             'limit'    => 20,
         ]);
@@ -1355,7 +1420,9 @@ function bonton_checkout_health_order_evidence($order, array $failure_notes)
         $flags[] = 'repeated';
     }
 
-    $flags = array_merge($flags, bonton_checkout_health_meta_flags($order));
+    if ($order) {
+        $flags = array_merge($flags, bonton_checkout_health_meta_flags($order));
+    }
 
     return [
         'primary'     => $primary,

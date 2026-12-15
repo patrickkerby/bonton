@@ -27,7 +27,16 @@ namespace {
     function add_filter($hook, $cb, $prio = 10, $args = 1) { $GLOBALS['bch_hooks'][$hook][] = $cb; }
     function wp_strip_all_tags($s) { return trim(strip_tags((string) $s)); }
     function get_comment($id) { return isset($GLOBALS['bch_comments'][$id]) ? $GLOBALS['bch_comments'][$id] : null; }
-    function wc_get_order($id) { return null; }
+    function wc_get_order($id)
+    {
+        foreach ($GLOBALS['bch_orders'] as $o) {
+            if ($o instanceof WC_Order && $o->get_id() === $id) {
+                return $o;
+            }
+        }
+        return null;
+    }
+    define('ARRAY_A', 'ARRAY_A');
     function wc_get_order_notes($args) { return []; }
     function wc_get_orders($args) { return $args['paged'] === 1 ? $GLOBALS['bch_orders'] : []; }
     function trailingslashit($s) { return rtrim($s, '/') . '/'; }
@@ -80,9 +89,32 @@ namespace {
     {
         public $comments = 'wp_comments';
         public $rows = [];
+        public $prefix = 'wp_';
+        public $posts = 'wp_posts';
+        public $postmeta = 'wp_postmeta';
         public function prepare($sql, ...$args) { return $sql; }
         public function esc_like($s) { return $s; }
-        public function get_results($sql) { return $this->rows; }
+        public function get_results($sql, $output = null)
+        {
+            if (strpos($sql, 'comment_post_ID') !== false) {
+                return $this->rows;
+            }
+            // Order rows, as the orders query returns them: shop orders only,
+            // refunds never reach this point.
+            $out = [];
+            foreach ($GLOBALS['bch_orders'] as $o) {
+                if (!($o instanceof WC_Order)) {
+                    continue;
+                }
+                $out[] = [
+                    'id'             => $o->get_id(),
+                    'status'         => 'wc-' . $o->get_status(),
+                    'created'        => $o->get_date_created()->setTimezone(new \DateTimeZone('UTC'))->format('Y-m-d H:i:s'),
+                    'payment_method' => $o->get_payment_method(),
+                ];
+            }
+            return $out;
+        }
     }
     $GLOBALS['wpdb'] = new BCH_WPDB();
 
