@@ -22,6 +22,13 @@ const BONTON_CHECKOUT_HEALTH_TZ = 'America/Edmonton';
 const BONTON_CHECKOUT_HEALTH_SOURCE = 'bonton-checkout-health';
 
 /**
+ * Bump when the cached report's structure or classification changes.
+ * A cached report with a different schema is rebuilt in full rather than
+ * merged, so old and new classifications are never mixed.
+ */
+const BONTON_CHECKOUT_HEALTH_SCHEMA = 2;
+
+/**
  * Record checkout-page error notices that fire during Place Order.
  * Woo's place-order-debug logs persist when validation fails; this
  * source keeps a classified, PII-light trail going forward.
@@ -47,23 +54,93 @@ add_filter('woocommerce_add_error', function ($message) {
     return $message;
 });
 
-add_action('woocommerce_order_status_failed', function ($order_id) {
-    $order = function_exists('wc_get_order') ? wc_get_order($order_id) : null;
-    if (!$order || !function_exists('wc_get_logger')) {
+/**
+ * Log the transition to failed with the note that caused it.
+ *
+ * Woo fires this action before it writes the transition note, so the note
+ * must come from $transition['note'], not from a notes query.
+ * Logging only: never throws into checkout or changes the order.
+ */
+add_action('woocommerce_order_status_failed', function ($order_id, $order = null, $transition = []) {
+    try {
+        if (!($order instanceof \WC_Order)) {
+            $order = function_exists('wc_get_order') ? wc_get_order($order_id) : null;
+        }
+        if (!$order) {
+            return;
+        }
+        $note   = is_array($transition) && isset($transition['note']) ? (string) $transition['note'] : '';
+        $manual = is_array($transition) && !empty($transition['manual']);
+        bonton_checkout_health_log_failure($order, $note, $manual ? 'status_failed_manual' : 'status_failed');
+    } catch (\Throwable $e) {
+        // Diagnostics must never affect checkout.
+    }
+}, 10, 3);
+
+/**
+ * Log repeat gateway failures on an order that is already failed.
+ *
+ * The gateway adds a plain note (no status change) when a failed order
+ * fails again. The transition note for the first failure also passes
+ * through here, so it is skipped: it was already logged above.
+ */
+add_action('woocommerce_order_note_added', function ($comment_id, $order = null) {
+    try {
+        if (!($order instanceof \WC_Order) || !$order->has_status('failed')) {
+            return;
+        }
+        $comment = get_comment($comment_id);
+        if (!$comment) {
+            return;
+        }
+        $text = (string) $comment->comment_content;
+        if (!bonton_checkout_health_is_repeat_failure_note($text)) {
+            return;
+        }
+        bonton_checkout_health_log_failure($order, $text, 'repeat_failure');
+    } catch (\Throwable $e) {
+        // Diagnostics must never affect checkout.
+    }
+}, 10, 2);
+
+/**
+ * Whether a note added to an already-failed order is a new failed attempt.
+ * A transition note ("<failure> Order status changed from X to Failed.")
+ * belongs to the status_failed event that was logged just before it.
+ */
+function bonton_checkout_health_is_repeat_failure_note($text)
+{
+    $text = wp_strip_all_tags((string) $text);
+
+    return bonton_checkout_health_is_failure_note($text)
+        && stripos($text, 'Order status changed') === false;
+}
+
+function bonton_checkout_health_log_failure($order, $note, $event)
+{
+    if (!function_exists('wc_get_logger')) {
         return;
     }
 
-    $snippet = bonton_checkout_health_order_note_blob($order);
+    $note     = trim(wp_strip_all_tags((string) $note));
+    $evidence = bonton_checkout_health_classify_note($note);
+    $snippet  = strlen($note) > 300 ? substr($note, 0, 297) . '...' : $note;
+
     wc_get_logger()->warning(
-        'Order failed: #' . $order->get_id() . ' ' . $snippet,
+        'Order failed: #' . $order->get_id() . ' [' . $evidence['primary'] . '] ' . $snippet,
         [
             'source'         => BONTON_CHECKOUT_HEALTH_SOURCE,
+            'schema'         => BONTON_CHECKOUT_HEALTH_SCHEMA,
+            'event'          => $event,
             'order_id'       => $order->get_id(),
             'payment_method' => $order->get_payment_method(),
-            'class'          => bonton_checkout_health_classify_text($snippet),
+            'class'          => bonton_checkout_health_classify_text($note),
+            'primary'        => $evidence['primary'],
+            'flags'          => $evidence['flags'],
+            'status_code'    => $evidence['status_code'],
         ]
     );
-});
+}
 
 if (defined('WP_CLI') && WP_CLI) {
     \WP_CLI::add_command('bonton checkout_health', __NAMESPACE__ . '\\bonton_checkout_health_command');
@@ -133,9 +210,22 @@ function bonton_checkout_health_command($args, $assoc_args)
     if ($after_causes) {
         \WP_CLI::log('  ' . $after_causes);
     }
+    foreach (['before' => $before, 'after' => $after] as $label => $row) {
+        if (isset($row['failed_attempts'])) {
+            \WP_CLI::log(sprintf(
+                '  %s: %d failed attempts (by attempt date) | %d failed-then-paid (same order) | %d/%d failed orders have a gateway note',
+                $label,
+                $row['failed_attempts'],
+                $row['recovered'],
+                isset($row['failed_with_note']) ? $row['failed_with_note'] : 0,
+                $row['failed']
+            ));
+        }
+    }
 
     $rows = [];
     foreach ($report['weeks'] as $week) {
+        $groups = bonton_checkout_health_group_primaries(isset($week['by_primary']) ? $week['by_primary'] : []);
         $rows[] = [
             'week'        => $week['week'],
             'period'      => $week['period'],
@@ -144,8 +234,11 @@ function bonton_checkout_health_command($args, $assoc_args)
             'cancelled'   => $week['cancelled'],
             'pending'     => $week['pending'],
             'fail_rate'   => $week['fail_rate'] . '%',
-            'avs_address' => $week['avs_address'],
-            'cvd'         => $week['cvd'],
+            'declined'    => $groups['declined'],
+            'fraud_rules' => $groups['fraud_rules'],
+            'incomplete'  => $groups['incomplete'],
+            'attempts'    => isset($week['failed_attempts']) ? $week['failed_attempts'] : 0,
+            'recovered'   => isset($week['recovered']) ? $week['recovered'] : 0,
             'debug'       => $week['place_order_debug'],
             'valid_dbg'   => $week['validation_debug'],
         ];
@@ -174,8 +267,11 @@ function bonton_checkout_health_command($args, $assoc_args)
         'cancelled',
         'pending',
         'fail_rate',
-        'avs_address',
-        'cvd',
+        'declined',
+        'fraud_rules',
+        'incomplete',
+        'attempts',
+        'recovered',
         'debug',
         'valid_dbg',
     ]);
@@ -207,6 +303,8 @@ function bonton_checkout_health_build_report($assoc_args = [])
 function bonton_checkout_health_cache_usable($cached)
 {
     return is_array($cached)
+        && isset($cached['schema'])
+        && intval($cached['schema']) === BONTON_CHECKOUT_HEALTH_SCHEMA
         && !empty($cached['weeks'])
         && !empty($cached['shipped_at'])
         && !empty($cached['range']['start'])
@@ -299,8 +397,10 @@ function bonton_checkout_health_build_incremental(array $cached, $assoc_args = [
         : bonton_checkout_health_period_totals($week_rows, 'after');
 
     return [
+        'schema'               => BONTON_CHECKOUT_HEALTH_SCHEMA,
         'build'                => 'incremental',
         'generated_at'         => $now->format(DATE_ATOM),
+        'retention'            => bonton_checkout_health_retention(),
         'shipped_at'           => $shipped->format(DATE_ATOM),
         'timezone'             => BONTON_CHECKOUT_HEALTH_TZ,
         'range'                => [
@@ -356,8 +456,10 @@ function bonton_checkout_health_assemble_report(\DateTime $start, \DateTime $end
     $now = new \DateTime('now', $tz);
 
     return [
+        'schema'               => BONTON_CHECKOUT_HEALTH_SCHEMA,
         'build'                => $build,
         'generated_at'         => $now->format(DATE_ATOM),
+        'retention'            => bonton_checkout_health_retention(),
         'shipped_at'           => $shipped->format(DATE_ATOM),
         'timezone'             => BONTON_CHECKOUT_HEALTH_TZ,
         'range'                => [
@@ -543,6 +645,8 @@ function bonton_checkout_health_widget()
 
     $after_ready = (intval($after['paid']) + intval($after['failed'])) > 0;
 
+    bonton_checkout_health_echo_schema_notice($report);
+
     echo '<p style="margin:0 0 10px;">Baseline is the six months before the 3 Oct 2026, 9am checkout page updates. Fail rate = failed ÷ (failed + paid).</p>';
 
     echo '<p style="margin:0 0 12px;font-size:1.35em;line-height:1.3;"><strong>' . esc_html(bonton_checkout_health_pct($before)) . '</strong> baseline fail rate';
@@ -585,7 +689,7 @@ function bonton_checkout_health_widget()
                 $when_row = '';
             }
             $url = bonton_checkout_health_order_url($row['id']);
-            echo '<li><a href="' . esc_url($url) . '">#' . intval($row['id']) . '</a> · ' . esc_html($when_row) . ' · ' . esc_html(bonton_checkout_health_class_label($row['class'])) . '</li>';
+            echo '<li><a href="' . esc_url($url) . '">#' . intval($row['id']) . '</a> · ' . esc_html($when_row) . ' · ' . esc_html(bonton_checkout_health_class_label(isset($row['primary']) ? $row['primary'] : $row['class'])) . '</li>';
         }
         echo '</ul>';
     }
@@ -614,7 +718,7 @@ function bonton_checkout_health_admin_page()
     }
 
     $report = get_option('bonton_checkout_health_report');
-    echo '<p>Fail rate = failed orders ÷ (failed + paid). That is the number to watch as the new checkout accumulates orders. Incomplete checkouts that never created an order show up in <code>place-order-debug</code> (Woo deletes those logs on success).</p>';
+    echo '<p>Fail rate = failed orders ÷ (failed + paid), by the date each order was created and its status now. It is kept unchanged so it compares with earlier snapshots. Causes come from the gateway\'s failure notes on each order, read by result: a fraud-rule reversal means the bank approved the card and the Moneris AVS/CVD/3DS settings reversed it.</p>';
 
     if (!is_array($report) || empty($report['weeks'])) {
         echo '<p>No cached report yet. This first run can take a minute.</p>';
@@ -635,6 +739,7 @@ function bonton_checkout_health_admin_page()
     }
 
     bonton_checkout_health_refresh_form();
+    bonton_checkout_health_echo_schema_notice($report);
 
     $before = $report['totals']['before'];
     $after  = $report['totals']['after'];
@@ -644,6 +749,7 @@ function bonton_checkout_health_admin_page()
     echo '<p style="font-size:1.5em;margin:0.25em 0 0.5em;"><strong>' . esc_html(bonton_checkout_health_pct($before)) . '</strong> of created orders failed</p>';
     echo '<p>' . intval($before['failed']) . ' failed · ' . intval($before['paid']) . ' paid · ' . intval($before['cancelled']) . ' cancelled.</p>';
     bonton_checkout_health_echo_fail_causes($before, true);
+    bonton_checkout_health_echo_attempts($before);
 
     echo '<h2>Since checkout page updates</h2>';
     if (!$after_ready) {
@@ -651,13 +757,15 @@ function bonton_checkout_health_admin_page()
     } else {
         echo '<p><strong>' . esc_html(bonton_checkout_health_pct($after)) . '</strong> fail rate (' . intval($after['failed']) . ' failed / ' . intval($after['paid']) . ' paid). Compare that to the baseline above.</p>';
         bonton_checkout_health_echo_fail_causes($after, false);
+        bonton_checkout_health_echo_attempts($after);
+        bonton_checkout_health_echo_methods($after);
     }
 
     $months = isset($report['months']) ? $report['months'] : bonton_checkout_health_months_from_weeks($report['weeks']);
     if ($months) {
         echo '<h2>By month</h2>';
-        echo '<table class="widefat striped" style="max-width:48rem;">';
-        echo '<thead><tr><th>Month</th><th>Paid</th><th>Failed</th><th>Fail rate</th><th>AVS / address</th><th>CVD</th></tr></thead><tbody>';
+        echo '<table class="widefat striped" style="max-width:64rem;">';
+        echo '<thead><tr><th>Month</th><th>Paid</th><th>Failed</th><th>Fail rate</th><th>Bank declined</th><th>Fraud-rule reversal</th><th>Incomplete / ticket</th><th>Other</th><th>Failed attempts<br><small>by attempt date</small></th><th>Failed, then paid<br><small>same order</small></th></tr></thead><tbody>';
         foreach (array_reverse($months) as $month) {
             $label = $month['month'];
             try {
@@ -671,8 +779,7 @@ function bonton_checkout_health_admin_page()
             echo '<td>' . intval($month['paid']) . '</td>';
             echo '<td>' . intval($month['failed']) . '</td>';
             echo '<td>' . bonton_checkout_health_fail_bar($month['fail_rate']) . esc_html(bonton_checkout_health_pct($month)) . '</td>';
-            echo '<td>' . intval($month['avs_address']) . '</td>';
-            echo '<td>' . intval($month['cvd']) . '</td>';
+            bonton_checkout_health_echo_group_cells($month);
             echo '</tr>';
         }
         echo '</tbody></table>';
@@ -680,7 +787,7 @@ function bonton_checkout_health_admin_page()
 
     echo '<h2>By week</h2>';
     echo '<table class="widefat striped">';
-    echo '<thead><tr><th>Week of</th><th>Period</th><th>Paid</th><th>Failed</th><th>Cancelled</th><th>Fail rate</th><th>AVS / address</th><th>CVD</th><th>Incomplete checkouts</th></tr></thead><tbody>';
+    echo '<thead><tr><th>Week of</th><th>Period</th><th>Paid</th><th>Failed</th><th>Cancelled</th><th>Fail rate</th><th>Bank declined</th><th>Fraud-rule reversal</th><th>Incomplete / ticket</th><th>Other</th><th>Failed attempts</th><th>Failed, then paid</th><th>place-order-debug files</th></tr></thead><tbody>';
     foreach (array_reverse($report['weeks']) as $week) {
         echo '<tr>';
         echo '<td>' . esc_html($week['week_start']) . '</td>';
@@ -689,8 +796,7 @@ function bonton_checkout_health_admin_page()
         echo '<td>' . intval($week['failed']) . '</td>';
         echo '<td>' . intval($week['cancelled']) . '</td>';
         echo '<td>' . bonton_checkout_health_fail_bar($week['fail_rate']) . esc_html(bonton_checkout_health_pct($week)) . '</td>';
-        echo '<td>' . intval($week['avs_address']) . '</td>';
-        echo '<td>' . intval($week['cvd']) . '</td>';
+        bonton_checkout_health_echo_group_cells($week);
         echo '<td>' . intval($week['place_order_debug']) . '</td>';
         echo '</tr>';
     }
@@ -699,9 +805,9 @@ function bonton_checkout_health_admin_page()
     $sample = isset($report['failed_order_sample']) ? $report['failed_order_sample'] : [];
     if ($sample) {
         echo '<h2>Recent failed orders</h2>';
-        echo '<p>Newest ' . count($sample) . ' failed orders (no customer details). Open one to read the Moneris/AVS note.</p>';
+        echo '<p>Newest ' . count($sample) . ' failed orders (no customer details). The cause is read from the latest gateway failure note; evidence lists everything found across attempts.</p>';
         echo '<table class="widefat striped">';
-        echo '<thead><tr><th>Order</th><th>When</th><th>Likely cause</th><th>Gateway note</th></tr></thead><tbody>';
+        echo '<thead><tr><th>Order</th><th>When</th><th>Method</th><th>Cause</th><th>Evidence</th><th>Attempts</th><th>Latest gateway note</th></tr></thead><tbody>';
         foreach ($sample as $row) {
             try {
                 $dt = new \DateTime($row['date']);
@@ -711,13 +817,17 @@ function bonton_checkout_health_admin_page()
                 $when_row = '';
             }
             $note = isset($row['note']) ? $row['note'] : '';
-            if (strlen($note) > 160) {
-                $note = substr($note, 0, 157) . '...';
+            if (strlen($note) > 220) {
+                $note = substr($note, 0, 217) . '...';
             }
             echo '<tr>';
             echo '<td><a href="' . esc_url(bonton_checkout_health_order_url($row['id'])) . '">#' . intval($row['id']) . '</a></td>';
+            $flags = isset($row['flags']) && is_array($row['flags']) ? array_map(__NAMESPACE__ . '\\bonton_checkout_health_flag_label', $row['flags']) : [];
             echo '<td>' . esc_html($when_row) . '</td>';
-            echo '<td>' . esc_html(bonton_checkout_health_class_label($row['class'])) . '</td>';
+            echo '<td>' . esc_html(isset($row['payment_method']) ? $row['payment_method'] : '') . '</td>';
+            echo '<td>' . esc_html(bonton_checkout_health_class_label(isset($row['primary']) ? $row['primary'] : $row['class'])) . '</td>';
+            echo '<td>' . esc_html(implode(', ', $flags)) . '</td>';
+            echo '<td>' . (isset($row['attempts']) ? intval($row['attempts']) : '—') . '</td>';
             echo '<td>' . esc_html($note) . '</td>';
             echo '</tr>';
         }
@@ -726,8 +836,8 @@ function bonton_checkout_health_admin_page()
 
     $debug = isset($report['place_order_debug']) ? $report['place_order_debug'] : [];
     if (!empty($debug['attempts'])) {
-        echo '<h2>Incomplete Place Order attempts</h2>';
-        echo '<p>Woo leftover <code>place-order-debug</code> files: <strong>' . intval($debug['attempts']) . '</strong>. These never became orders. Validation stops (address/fields) before the checkout page updates: ' . intval($debug['before']['validation']) . '. After: ' . intval($debug['after']['validation']) . '.</p>';
+        echo '<h2>Leftover Place Order debug logs</h2>';
+        echo '<p>Woo leftover <code>place-order-debug</code> files: <strong>' . intval($debug['attempts']) . '</strong>. Files that stop at steps 1–2 never became orders (validation stops before the checkout page updates: ' . intval($debug['before']['validation']) . '; after: ' . intval($debug['after']['validation']) . '). Files that reach steps 4–5 usually belong to an order that already exists and may be counted above, so do not add these to failed orders as separate lost sales.</p>';
         if (!empty($debug['by_last_step'])) {
             echo '<ul>';
             $i = 0;
@@ -741,7 +851,63 @@ function bonton_checkout_health_admin_page()
         }
     }
 
+    $retention = isset($report['retention']) && is_array($report['retention']) ? $report['retention'] : [];
+    if ($retention) {
+        $labels = ['checkout_health_logs' => 'Checkout-health log', 'place_order_debug' => 'place-order-debug', 'moneris_logs' => 'Moneris log'];
+        $parts = [];
+        foreach ($labels as $key => $label) {
+            $parts[] = $label . ': ' . (!empty($retention[$key]) ? $retention[$key] : 'none on disk');
+        }
+        echo '<h2>Coverage</h2>';
+        echo '<p>Oldest retained log files — ' . esc_html(implode(' · ', $parts)) . '. Order counts and causes come from orders and their notes, which are kept indefinitely; log files are pruned by WooCommerce. Checkout-health log entries written before the December 2026 update have empty note text.</p>';
+    }
+
     echo '</div>';
+}
+
+function bonton_checkout_health_echo_schema_notice($report)
+{
+    if (isset($report['schema']) && intval($report['schema']) === BONTON_CHECKOUT_HEALTH_SCHEMA) {
+        return;
+    }
+    echo '<div class="notice notice-warning inline"><p>This snapshot was built before the failure-cause update and lacks the new breakdown. The next refresh rebuilds it in full (it can take a few minutes).</p></div>';
+}
+
+function bonton_checkout_health_echo_group_cells($row)
+{
+    $has = isset($row['by_primary']) && is_array($row['by_primary']);
+    $groups = bonton_checkout_health_group_primaries($has ? $row['by_primary'] : []);
+    foreach (['declined', 'fraud_rules', 'incomplete', 'other'] as $key) {
+        echo '<td>' . ($has ? intval($groups[$key]) : '—') . '</td>';
+    }
+    echo '<td>' . (isset($row['failed_attempts']) ? intval($row['failed_attempts']) : '—') . '</td>';
+    echo '<td>' . (isset($row['recovered']) ? intval($row['recovered']) : '—') . '</td>';
+}
+
+function bonton_checkout_health_echo_attempts($row)
+{
+    if (!isset($row['failed_attempts'])) {
+        return;
+    }
+    $failed = isset($row['failed']) ? intval($row['failed']) : 0;
+    $noted  = isset($row['failed_with_note']) ? intval($row['failed_with_note']) : 0;
+    echo '<p>' . intval($row['failed_attempts']) . ' failed payment attempts (by attempt date; one order can have several) · '
+        . intval($row['recovered']) . ' orders failed at least once and are now paid (same order only; a retry as a new order is not linked) · '
+        . ($failed > 0 ? $noted . ' of ' . $failed . ' failed orders have a gateway failure note.' : '')
+        . '</p>';
+}
+
+function bonton_checkout_health_echo_methods($row)
+{
+    if (empty($row['by_method']) || !is_array($row['by_method'])) {
+        return;
+    }
+    echo '<table class="widefat striped" style="max-width:32rem;margin-bottom:1em;"><thead><tr><th>Payment method</th><th>Paid</th><th>Failed</th><th>Fail rate</th></tr></thead><tbody>';
+    foreach ($row['by_method'] as $method => $counts) {
+        $counts = bonton_checkout_health_with_fail_rate($counts);
+        echo '<tr><td>' . esc_html($method) . '</td><td>' . intval($counts['paid']) . '</td><td>' . intval($counts['failed']) . '</td><td>' . esc_html(bonton_checkout_health_pct($counts)) . '</td></tr>';
+    }
+    echo '</tbody></table>';
 }
 
 function bonton_checkout_health_empty_weeks(\DateTime $start, \DateTime $end, \DateTime $shipped)
@@ -778,6 +944,12 @@ function bonton_checkout_health_empty_weeks(\DateTime $start, \DateTime $end, \D
             'validation_debug'  => 0,
             'payment_debug'     => 0,
             'fail_rate'         => 0,
+            // Failed-order causes, by order-created week.
+            'by_primary'        => [],
+            // Gateway failure notes, by the week the attempt happened.
+            'failed_attempts'   => 0,
+            // Created this week, now paid, with at least one earlier failed attempt.
+            'recovered'         => 0,
         ];
         $cursor->modify('+1 week');
     }
@@ -796,6 +968,19 @@ function bonton_checkout_health_fill_orders(array $weeks, \DateTime $start, \Dat
         'after'  => bonton_checkout_health_empty_period_row(),
     ];
     $shipped_ts    = $shipped->getTimestamp();
+
+    // Failed attempts, counted by the date of the attempt (not the order).
+    $failure_notes = bonton_checkout_health_failure_notes_since($start, $end);
+    foreach ($failure_notes as $notes) {
+        foreach ($notes as $note) {
+            $at = (new \DateTime('@' . $note['at']))->setTimezone($tz);
+            $week = $at->format('o-\WW');
+            if (isset($weeks[$week])) {
+                $weeks[$week]['failed_attempts'] = intval(isset($weeks[$week]['failed_attempts']) ? $weeks[$week]['failed_attempts'] : 0) + 1;
+            }
+            $split[$note['at'] >= $shipped_ts ? 'after' : 'before']['failed_attempts']++;
+        }
+    }
 
     $paged = 1;
     $batch = 100;
@@ -824,15 +1009,24 @@ function bonton_checkout_health_fill_orders(array $weeks, \DateTime $start, \Dat
 
             $side   = $created->getTimestamp() >= $shipped_ts ? 'after' : 'before';
             $status = $order->get_status();
+            $method = $order->get_payment_method() ?: 'none';
+            $notes  = isset($failure_notes[$order->get_id()]) ? $failure_notes[$order->get_id()] : [];
+
             if (in_array($status, $paid_statuses, true)) {
                 $weeks[$week]['paid']++;
                 $split[$side]['paid']++;
+                bonton_checkout_health_count_method($split[$side], $method, 'paid');
+                if ($notes) {
+                    $weeks[$week]['recovered'] = intval(isset($weeks[$week]['recovered']) ? $weeks[$week]['recovered'] : 0) + 1;
+                    $split[$side]['recovered']++;
+                }
                 continue;
             }
 
             if ($status === 'failed') {
                 $weeks[$week]['failed']++;
                 $split[$side]['failed']++;
+                bonton_checkout_health_count_method($split[$side], $method, 'failed');
             } elseif ($status === 'cancelled') {
                 $weeks[$week]['cancelled']++;
                 $split[$side]['cancelled']++;
@@ -843,6 +1037,8 @@ function bonton_checkout_health_fill_orders(array $weeks, \DateTime $start, \Dat
                 $weeks[$week]['other']++;
             }
 
+            // Legacy columns: same single-bucket classifier as earlier
+            // snapshots, now over the full note text.
             $blob  = bonton_checkout_health_order_note_blob($order);
             $class = bonton_checkout_health_classify_text($blob);
             if ($class === 'avs_address') {
@@ -855,20 +1051,37 @@ function bonton_checkout_health_fill_orders(array $weeks, \DateTime $start, \Dat
                 $weeks[$week]['other_decline']++;
             }
 
-            if ($status === 'failed') {
-                $bucket = bonton_checkout_health_fail_bucket($class);
-                $split[$side]['by_class'][$bucket]++;
+            if ($status !== 'failed') {
+                continue;
             }
 
-            if ($status === 'failed' && $detail_limit > 0) {
+            $bucket = bonton_checkout_health_fail_bucket($class);
+            $split[$side]['by_class'][$bucket]++;
+
+            $evidence = bonton_checkout_health_order_evidence($order, $notes);
+            $primary  = $evidence['primary'];
+            if (!isset($weeks[$week]['by_primary']) || !is_array($weeks[$week]['by_primary'])) {
+                $weeks[$week]['by_primary'] = [];
+            }
+            $weeks[$week]['by_primary'][$primary] = (isset($weeks[$week]['by_primary'][$primary]) ? $weeks[$week]['by_primary'][$primary] : 0) + 1;
+            $split[$side]['by_primary'][$primary] = (isset($split[$side]['by_primary'][$primary]) ? $split[$side]['by_primary'][$primary] : 0) + 1;
+            if ($evidence['attempts'] > 0) {
+                $split[$side]['failed_with_note']++;
+            }
+
+            if ($detail_limit > 0) {
                 $sample[] = [
                     'id'             => $order->get_id(),
                     'date'           => $local->format(DATE_ATOM),
                     'period'         => $side,
                     'status'         => $status,
                     'class'          => $class,
-                    'payment_method' => $order->get_payment_method(),
-                    'note'           => $blob,
+                    'primary'        => $primary,
+                    'flags'          => $evidence['flags'],
+                    'attempts'       => $evidence['attempts'],
+                    'status_code'    => $evidence['status_code'],
+                    'payment_method' => $method,
+                    'note'           => $evidence['latest_note'] !== '' ? $evidence['latest_note'] : $blob,
                 ];
                 if (count($sample) > $detail_limit) {
                     $sample = array_slice($sample, -$detail_limit);
@@ -895,6 +1108,18 @@ function bonton_checkout_health_fill_orders(array $weeks, \DateTime $start, \Dat
     return $weeks;
 }
 
+function bonton_checkout_health_count_method(array &$row, $method, $field)
+{
+    if (!isset($row['by_method'][$method])) {
+        $row['by_method'][$method] = ['paid' => 0, 'failed' => 0];
+    }
+    $row['by_method'][$method][$field]++;
+}
+
+/**
+ * Internal order notes, newest first, untruncated. Classification reads the
+ * full text; only display code shortens it.
+ */
 function bonton_checkout_health_order_note_blob($order)
 {
     $parts = [];
@@ -902,28 +1127,275 @@ function bonton_checkout_health_order_note_blob($order)
         $notes = wc_get_order_notes([
             'order_id' => $order->get_id(),
             'type'     => 'internal',
-            'limit'    => 8,
+            'limit'    => 20,
         ]);
         foreach ($notes as $note) {
             $parts[] = wp_strip_all_tags($note->content);
         }
     }
 
-    foreach (['_moneris_avs_result', '_moneris_csc_result', '_avs_result', '_csc_result'] as $key) {
-        $val = $order->get_meta($key, true);
-        if ($val !== '' && $val !== null) {
-            $parts[] = $key . '=' . (is_scalar($val) ? $val : wp_json_encode($val));
+    return trim(implode(' | ', $parts));
+}
+
+/**
+ * Gateway failure notes are written by the payment framework as
+ * "<Method title> Payment Failed (<detail>)", once per failed attempt.
+ */
+function bonton_checkout_health_is_failure_note($text)
+{
+    return (bool) preg_match('/Payment Failed \(/i', (string) $text);
+}
+
+/**
+ * Primary categories, in precedence order. An attempt can carry several
+ * evidence flags; the first category here whose flag is present becomes its
+ * primary category, which is what totals count.
+ *
+ * Fraud-rule reasons come first: they only appear when the bank approved the
+ * authorization and the Moneris plugin's own AVS/CVD/3DS settings reversed it.
+ * Mismatches rank above "could not be verified", because a mismatch is the
+ * stronger signal.
+ */
+function bonton_checkout_health_primary_order()
+{
+    return [
+        'cvd_mismatch',
+        'avs_mismatch',
+        'tds_failed',
+        'avs_unverified',
+        'cvd_unverified',
+        'fraud_rule_other',
+        'issuer_decline',
+        'incomplete',
+        'transport',
+    ];
+}
+
+/**
+ * The fraud-rule categories: approved by the bank, reversed by local settings.
+ */
+function bonton_checkout_health_fraud_rule_primaries()
+{
+    return ['cvd_mismatch', 'avs_mismatch', 'tds_failed', 'avs_unverified', 'cvd_unverified', 'fraud_rule_other'];
+}
+
+/**
+ * Classify one gateway failure note by its result values.
+ *
+ * Moneris (3.x) failure note shapes:
+ * - Fraud-rule reversal: "Status code 027: AVS could not be verified, CAVV
+ *   authentication failed. Transaction ID …". The status code is the
+ *   approved authorization's code (< 050).
+ * - Bank decline: "Status code 481" / "Status code 05: DECLINED" (>= 050).
+ * - No response code, e.g. an invalid ticket: "Transaction incomplete".
+ *
+ * The plugin's rejection message adds "CAVV authentication failed" whenever
+ * 3DS is enabled and the 3DS result is empty, even though its decision
+ * skipped the empty result. So CAVV next to an AVS/CSC reason is not proof
+ * of a 3DS failure (tds_unconfirmed). CAVV alone is: without an AVS or CSC
+ * reason, the reversal can only have come from a real 3DS result.
+ *
+ * @return array{primary:string, flags:string[], status_code:?string}
+ */
+function bonton_checkout_health_classify_note($text)
+{
+    $t     = (string) $text;
+    $flags = [];
+    $code  = null;
+
+    // Moneris response codes are three digits: 000-049 approved, 050+ declined.
+    // Anything else is recorded but not interpreted.
+    $coded = false;
+    if (preg_match('/status code:?\s*(\d{1,3})\b/i', $t, $m)) {
+        $code = $m[1];
+        if (strlen($code) === 3) {
+            $coded   = true;
+            $flags[] = intval($code) < 50 ? 'gateway_approved' : 'issuer_decline';
         }
     }
 
-    $text = trim(implode(' | ', $parts));
-    if (strlen($text) > 400) {
-        $text = substr($text, 0, 397) . '...';
+    if (preg_match('/\bAVS postal code (?:no )?match, street address (?:no )?match/i', $t)) {
+        $flags[] = 'avs_mismatch';
+    }
+    if (preg_match('/\bAVS could not be verified/i', $t)) {
+        $flags[] = 'avs_unverified';
+    }
+    if (preg_match('/\bAVS unknown error/i', $t)) {
+        $flags[] = 'avs_unknown';
+    }
+    if (preg_match('/\bCSC no match/i', $t)) {
+        $flags[] = 'cvd_mismatch';
+    }
+    if (preg_match('/\bCSC could not be verified/i', $t)) {
+        $flags[] = 'cvd_unverified';
+    }
+    if (preg_match('/\bCSC invalid/i', $t)) {
+        $flags[] = 'cvd_unknown';
     }
 
-    return $text;
+    $has_avs_cvd = (bool) array_intersect($flags, ['avs_mismatch', 'avs_unverified', 'avs_unknown', 'cvd_mismatch', 'cvd_unverified', 'cvd_unknown']);
+    if (preg_match('/\bCAVV\b.*authentication failed/i', $t)) {
+        $flags[] = $has_avs_cvd ? 'tds_unconfirmed' : 'tds_failed';
+    }
+
+    $has_fraud_reason = $has_avs_cvd || in_array('tds_failed', $flags, true);
+    if ($has_fraud_reason) {
+        $flags[] = 'local_reversal';
+        if (in_array('avs_unknown', $flags, true) || in_array('cvd_unknown', $flags, true)) {
+            $flags[] = 'fraud_rule_other';
+        }
+    }
+
+    if (preg_match('/transaction incomplete|invalid ticket|ticket (?:is )?(?:invalid|expired)/i', $t)) {
+        $flags[] = 'incomplete';
+    }
+    if (preg_match('/curl error|timed? ?out|could not connect|connection (?:refused|reset|failed)|request failed|communication error|http error/i', $t)) {
+        $flags[] = 'transport';
+    }
+    // Notes without a three-digit code may still spell out a decline.
+    if (!$coded && preg_match('/declin|do not honou?r|insufficient|hold card|expired card|pick ?up card/i', $t)) {
+        $flags[] = 'issuer_decline';
+    }
+
+    $flags   = array_values(array_unique($flags));
+    $primary = 'other';
+    foreach (bonton_checkout_health_primary_order() as $candidate) {
+        if (in_array($candidate, $flags, true)) {
+            $primary = $candidate;
+            break;
+        }
+    }
+
+    return [
+        'primary'     => $primary,
+        'flags'       => $flags,
+        'status_code' => $code,
+    ];
 }
 
+/**
+ * AVS/CVD results the Moneris plugin stored on the order.
+ *
+ * The plugin writes _wc_moneris_avs / _wc_moneris_csc only on approved or
+ * held paths, so a missing value on a failed order means "unknown", never
+ * "check did not run". Raw codes are card-specific; the plugin's own mapping
+ * is used when it is available. Match results are recorded as matches, not
+ * failures.
+ *
+ * @return string[] evidence flags
+ */
+function bonton_checkout_health_meta_flags($order)
+{
+    $flags = [];
+    $avs   = strtoupper(trim((string) $order->get_meta('_wc_moneris_avs', true)));
+    $csc   = strtoupper(trim((string) $order->get_meta('_wc_moneris_csc', true)));
+    $card  = (string) $order->get_meta('_wc_moneris_card_type', true);
+    $class = '\WC_Moneris_Checkout_API_Response';
+
+    if ($avs !== '') {
+        $unified = class_exists($class) && is_callable([$class, 'get_avs_code_mapping'])
+            ? $class::get_avs_code_mapping($card, $avs)
+            : null;
+        $map = ['Y' => 'avs_match', 'Z' => 'avs_mismatch', 'A' => 'avs_mismatch', 'N' => 'avs_mismatch', 'U' => 'avs_unverified'];
+        $flags[] = isset($map[$unified]) ? $map[$unified] : 'avs_unknown';
+    }
+
+    if ($csc !== '') {
+        // Moneris CVD results look like "1M": the letter is the result.
+        $letter  = strlen($csc) > 1 ? $csc[1] : $csc;
+        $unified = class_exists($class) && is_callable([$class, 'get_csc_code_mapping'])
+            ? $class::get_csc_code_mapping($card, $letter)
+            : null;
+        $map = ['M' => 'cvd_match', 'N' => 'cvd_mismatch', 'U' => 'cvd_unverified'];
+        $flags[] = isset($map[$unified]) ? $map[$unified] : 'cvd_unknown';
+    }
+
+    return $flags;
+}
+
+/**
+ * Evidence for one order from its gateway failure notes (oldest first).
+ * Each failure note is one failed attempt; the latest decides the primary
+ * category, and flags are the union across attempts.
+ *
+ * @param array $failure_notes list of ['at' => int, 'text' => string]
+ */
+function bonton_checkout_health_order_evidence($order, array $failure_notes)
+{
+    $flags   = [];
+    $primary = 'no_gateway_note';
+    $code    = null;
+    $latest  = '';
+
+    foreach ($failure_notes as $note) {
+        $ev      = bonton_checkout_health_classify_note($note['text']);
+        $flags   = array_merge($flags, $ev['flags']);
+        $primary = $ev['primary'];
+        $code    = $ev['status_code'];
+        $latest  = $note['text'];
+    }
+
+    if (count($failure_notes) > 1) {
+        $flags[] = 'repeated';
+    }
+
+    $flags = array_merge($flags, bonton_checkout_health_meta_flags($order));
+
+    return [
+        'primary'     => $primary,
+        'flags'       => array_values(array_unique($flags)),
+        'attempts'    => count($failure_notes),
+        'status_code' => $code,
+        'latest_note' => $latest,
+    ];
+}
+
+/**
+ * All gateway failure notes since $start, grouped by order, oldest first.
+ * One query instead of a notes lookup per order. Notes live in wp_comments
+ * with HPOS too.
+ *
+ * @return array<int, array<int, array{at:int, text:string}>>
+ */
+function bonton_checkout_health_failure_notes_since(\DateTime $start, \DateTime $end)
+{
+    global $wpdb;
+
+    $start_gmt = (clone $start)->setTimezone(new \DateTimeZone('UTC'))->format('Y-m-d H:i:s');
+    $end_gmt   = (clone $end)->setTimezone(new \DateTimeZone('UTC'))->format('Y-m-d H:i:s');
+
+    $rows = $wpdb->get_results($wpdb->prepare(
+        "SELECT comment_post_ID AS order_id, comment_date_gmt AS at, comment_content AS content
+         FROM {$wpdb->comments}
+         WHERE comment_type = 'order_note'
+           AND comment_date_gmt BETWEEN %s AND %s
+           AND comment_content LIKE %s
+         ORDER BY comment_date_gmt ASC, comment_ID ASC",
+        $start_gmt,
+        $end_gmt,
+        '%' . $wpdb->esc_like('Payment Failed (') . '%'
+    ));
+
+    $out = [];
+    foreach ((array) $rows as $row) {
+        $ts = strtotime($row->at . ' UTC');
+        if ($ts === false) {
+            continue;
+        }
+        $out[(int) $row->order_id][] = [
+            'at'   => $ts,
+            'text' => wp_strip_all_tags((string) $row->content),
+        ];
+    }
+
+    return $out;
+}
+
+/**
+ * Legacy single-bucket classifier. Still used for customer-facing checkout
+ * notices and for the legacy avs_address / cvd columns, so those stay
+ * comparable with earlier snapshots. Gateway notes use classify_note().
+ */
 function bonton_checkout_health_classify_text($text)
 {
     $t = strtolower((string) $text);
@@ -1248,6 +1720,9 @@ function bonton_checkout_health_months_from_weeks(array $weeks)
                 'avs_address' => 0,
                 'cvd'         => 0,
                 'fail_rate'   => 0,
+                'by_primary'      => [],
+                'failed_attempts' => 0,
+                'recovered'       => 0,
             ];
         }
         $months[$key]['paid']        += $week['paid'];
@@ -1255,6 +1730,13 @@ function bonton_checkout_health_months_from_weeks(array $weeks)
         $months[$key]['cancelled']   += $week['cancelled'];
         $months[$key]['avs_address'] += $week['avs_address'];
         $months[$key]['cvd']         += $week['cvd'];
+        $months[$key]['failed_attempts'] += isset($week['failed_attempts']) ? intval($week['failed_attempts']) : 0;
+        $months[$key]['recovered']       += isset($week['recovered']) ? intval($week['recovered']) : 0;
+        if (!empty($week['by_primary']) && is_array($week['by_primary'])) {
+            foreach ($week['by_primary'] as $primary => $count) {
+                $months[$key]['by_primary'][$primary] = (isset($months[$key]['by_primary'][$primary]) ? $months[$key]['by_primary'][$primary] : 0) + intval($count);
+            }
+        }
     }
 
     foreach ($months as $key => $month) {
@@ -1288,6 +1770,17 @@ function bonton_checkout_health_class_label($class)
         'payment'      => 'Payment',
         'order_create' => 'Could not create order',
         'other'        => 'Other / unknown',
+        // Schema 2 primary categories.
+        'cvd_mismatch'     => 'Card code mismatch (fraud rule)',
+        'avs_mismatch'     => 'Address mismatch (fraud rule)',
+        'tds_failed'       => '3-D Secure failed',
+        'avs_unverified'   => 'Address could not be verified (fraud rule)',
+        'cvd_unverified'   => 'Card code could not be verified (fraud rule)',
+        'fraud_rule_other' => 'Other fraud rule',
+        'issuer_decline'   => 'Bank declined',
+        'incomplete'       => 'Incomplete / invalid ticket',
+        'transport'        => 'Gateway connection error',
+        'no_gateway_note'  => 'No gateway failure note',
     ];
 
     return isset($map[$class]) ? $map[$class] : $class;
@@ -1323,6 +1816,12 @@ function bonton_checkout_health_empty_period_row()
         'cvd'         => 0,
         'fail_rate'   => 0,
         'by_class'    => bonton_checkout_health_empty_by_class(),
+        // Schema 2: failed-order causes by evidence, not by keyword.
+        'by_primary'       => [],
+        'by_method'        => [],
+        'failed_attempts'  => 0,
+        'recovered'        => 0,
+        'failed_with_note' => 0,
     ];
 }
 
@@ -1361,6 +1860,21 @@ function bonton_checkout_health_normalize_by_class($by_class)
 
 function bonton_checkout_health_fail_causes_text($row)
 {
+    $failed = isset($row['failed']) ? intval($row['failed']) : 0;
+    if ($failed > 0 && !empty($row['by_primary']) && is_array($row['by_primary'])) {
+        $counts = $row['by_primary'];
+        arsort($counts);
+        $parts = [];
+        foreach ($counts as $primary => $count) {
+            if (intval($count) > 0) {
+                $parts[] = intval($count) . ' ' . bonton_checkout_health_class_label($primary);
+            }
+        }
+        if ($parts) {
+            return 'Of ' . $failed . ' failed: ' . implode(' · ', $parts);
+        }
+    }
+
     if (empty($row['by_class']) || !is_array($row['by_class']) || array_sum($row['by_class']) === 0) {
         return '';
     }
@@ -1441,4 +1955,78 @@ function bonton_checkout_health_period_totals(array $weeks, $period)
         'cvd'         => $cvd,
         'fail_rate'   => $denom > 0 ? round(100 * $failed / $denom, 1) : 0,
     ];
+}
+
+/**
+ * Bank declines, fraud-rule reversals, incomplete/ticket, and the rest,
+ * from a by_primary count map.
+ */
+function bonton_checkout_health_group_primaries($by_primary)
+{
+    $out = ['declined' => 0, 'fraud_rules' => 0, 'incomplete' => 0, 'other' => 0];
+    if (!is_array($by_primary)) {
+        return $out;
+    }
+    $fraud = bonton_checkout_health_fraud_rule_primaries();
+    foreach ($by_primary as $primary => $count) {
+        $count = intval($count);
+        if (in_array($primary, $fraud, true)) {
+            $out['fraud_rules'] += $count;
+        } elseif ($primary === 'issuer_decline') {
+            $out['declined'] += $count;
+        } elseif ($primary === 'incomplete') {
+            $out['incomplete'] += $count;
+        } else {
+            $out['other'] += $count;
+        }
+    }
+
+    return $out;
+}
+
+function bonton_checkout_health_flag_label($flag)
+{
+    $map = [
+        'gateway_approved' => 'bank approved',
+        'issuer_decline'   => 'bank declined',
+        'local_reversal'   => 'reversed by fraud rule',
+        'avs_match'        => 'AVS match',
+        'avs_mismatch'     => 'AVS mismatch',
+        'avs_unverified'   => 'AVS unverifiable',
+        'avs_unknown'      => 'AVS unknown',
+        'cvd_match'        => 'CVD match',
+        'cvd_mismatch'     => 'CVD mismatch',
+        'cvd_unverified'   => 'CVD unverifiable',
+        'cvd_unknown'      => 'CVD unknown',
+        'tds_failed'       => '3DS failed',
+        'tds_unconfirmed'  => '3DS message not confirmed',
+        'fraud_rule_other' => 'other fraud rule',
+        'incomplete'       => 'incomplete',
+        'transport'        => 'connection error',
+        'repeated'         => 'repeated attempts',
+    ];
+
+    return isset($map[$flag]) ? $map[$flag] : $flag;
+}
+
+/**
+ * Oldest retained log date per source, from WooCommerce's
+ * "<source>-YYYY-MM-DD-<hash>.log" file names.
+ */
+function bonton_checkout_health_retention()
+{
+    $out = [];
+    foreach (['checkout_health_logs' => BONTON_CHECKOUT_HEALTH_SOURCE, 'place_order_debug' => 'place-order-debug', 'moneris_logs' => 'moneris'] as $key => $prefix) {
+        $oldest = null;
+        foreach (bonton_checkout_health_glob_logs($prefix) as $file) {
+            if (preg_match('/-(\d{4}-\d{2}-\d{2})-[a-f0-9]+\.log$/', basename($file), $m)) {
+                if ($oldest === null || $m[1] < $oldest) {
+                    $oldest = $m[1];
+                }
+            }
+        }
+        $out[$key] = $oldest;
+    }
+
+    return $out;
 }
