@@ -68,6 +68,14 @@ namespace {
         public function get_date_created() { return $this->created ? new \DateTime($this->created) : null; }
     }
 
+    // Like Woo's refund: not a WC_Order, "completed" status, no payment method.
+    class BCH_Refund
+    {
+        public function get_status() { return 'completed'; }
+        public function get_date_created() { return new \DateTime('2026-12-05T10:00:00-07:00'); }
+        public function get_id() { return 99; }
+    }
+
     class BCH_WPDB
     {
         public $comments = 'wp_comments';
@@ -232,6 +240,7 @@ namespace App {
         new \WC_Order(21, 'failed', [], '2026-12-03T10:00:00-07:00'),
         new \WC_Order(22, 'failed', [], '2026-12-03T11:00:00-07:00', 'other_gateway'),
         new \WC_Order(23, 'completed', [], '2026-12-04T10:00:00-07:00'),
+        new \BCH_Refund(),
     ];
     $GLOBALS['wpdb']->rows = [
         (object) ['order_id' => 20, 'at' => '2026-12-02 17:01:00', 'content' => 'Moneris Payment Failed (Status code 025: AVS could not be verified.) Order status changed from Pending payment to Failed.'],
@@ -241,7 +250,7 @@ namespace App {
     $weeks = bonton_checkout_health_empty_weeks($start, $end, $shipped);
     $weeks = bonton_checkout_health_fill_orders($weeks, $start, $end, $shipped, 10);
     $after = $weeks['_split']['after'];
-    check('legacy fail rate unchanged: 2 failed / 2 paid', $after['paid'] === 2 && $after['failed'] === 2 && $after['fail_rate'] == 50);
+    check('refund skipped, not counted as paid; legacy fail rate: 2 failed / 2 paid', $after['paid'] === 2 && $after['failed'] === 2 && $after['fail_rate'] == 50);
     check('failed-then-paid on same order', $after['recovered'] === 1);
     check('attempts = failure notes, not orders', $after['failed_attempts'] === 3);
     check('attempts bucketed by attempt week', $weeks['2026-W50']['failed_attempts'] === 1 && $weeks['2026-W49']['failed_attempts'] === 2);

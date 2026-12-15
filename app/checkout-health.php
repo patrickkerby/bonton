@@ -988,6 +988,9 @@ function bonton_checkout_health_fill_orders(array $weeks, \DateTime $start, \Dat
         $orders = wc_get_orders([
             'limit'        => $batch,
             'paged'        => $paged,
+            // Orders only: without this, refunds come back too, and their
+            // "completed" status counted them as paid orders.
+            'type'         => 'shop_order',
             'status'       => array_merge($paid_statuses, $fail_statuses),
             'date_created' => $start->format('Y-m-d H:i:s') . '...' . $end->format('Y-m-d H:i:s'),
             'orderby'      => 'date',
@@ -996,6 +999,9 @@ function bonton_checkout_health_fill_orders(array $weeks, \DateTime $start, \Dat
         ]);
 
         foreach ($orders as $order) {
+            if (!($order instanceof \WC_Order)) {
+                continue;
+            }
             $created = $order->get_date_created();
             if (!$created) {
                 continue;
